@@ -1,0 +1,13 @@
+---
+- name: Validate an SP-OPS installation on the controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Validate external configuration and the selected targets
+      sp_ops_validate:
+      register: validation
+
+    - name: Show validated selection
+      ansible.builtin.debug:
+        var: validation.selection
