@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added external installation and target validation through Make and native
+  Ansible, including local controller protections and SSH destination checks.
+
 - Added local dependency declarations, example inventories, repository hygiene
   tests and architectural decisions.
 - Locked the control toolchain and added native Ansible inventory loading to

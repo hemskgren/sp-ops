@@ -5,9 +5,11 @@ Git update, run `make setup`, `make lint` and `make test`. Setup uses
 `uv sync --locked`. A stale lockfile stops setup so that the dependency
 change can be reviewed. Review the change log before selecting any operation.
 
-Once published, the intended update paths are a fast-forward Git update
-(`git pull --ff-only`) or checkout of a reviewed release. Branch and release
-policy is pending. Local installation validation is future work.
+Update the checkout with `git pull --ff-only`, synchronize dependencies and
+rerun `make validate` for the installation and targets you intend to use. The
+update preserves external configuration and local ignored settings. A new
+capability remains disabled when it is absent from the installation policy.
+[Running validation](getting-started.md#validate-an-installation)
 
 For a deliberate dependency update, review the changes to `pyproject.toml`
 and `uv.lock` together. [Requalify the toolchain](testing.md) before adoption.
@@ -21,6 +23,6 @@ schemas locally with migration guidance. Neither Git updates nor setup may
 rewrite operator data. Any migration needs a separate preview, recoverable
 backup, explicit invocation and validation.
 
-Before qualifying updates, compare external fixture files byte for byte before
-and after updating and replacing a clone. Reattach the same fixtures, confirm
-isolation and check that newly available capabilities stay inactive.
+The local update test compares external fixture files byte for byte across
+a fast-forward and a replacement clone. It validates the same installation
+before and after and checks that a newly available capability stays disabled.

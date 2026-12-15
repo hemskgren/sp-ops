@@ -1,23 +1,43 @@
 # Operational safety
 
-These are design requirements for future host operations. No connection or
-enforcement code ships in the foundation.
+## Local target validation
 
-## Before opening any connection
+The validation play runs on the controller. It checks the external inventory
+and shows the exact host or group selected. Both supported entry points
+start Ansible in a private temporary directory with fixed configuration and
+an explicit environment. The outer play uses the built-in host-list inventory
+for localhost and leaves inventory vars plugins disabled. The action loads
+the inspected static YAML and inventory-relative variables from a temporary
+copy. Invalid or inconsistent selections fail before SSH inspection.
 
-Require an explicit environment, installation and named inventory host or
-group. Reject identity mismatches, missing or empty selections, unrestricted
-patterns, unknown members and conflicting aliases. Show the resolved hosts.
-Use the same essential checks in the native playbook path and through Make.
+The action compares controller hostnames and exact IPv4 and IPv6 interface
+addresses with the intended destination. It rejects local connection
+plugins, loopback and unspecified addresses, IPv4-mapped forms, unsafe
+destinations and unresolved names. It checks every address returned by the
+resolver, including mixed local and remote answers. A remote address on a
+shared LAN or VPN can pass. Validation detects conflicting inline host
+settings, duplicate effective host and port pairs and overlapping resolved
+address and port pairs among selected hosts.
 
-Reject local connection plugins, implicit local targets, localhost, loopback,
-unspecified addresses and the control node's short and fully qualified names.
-Check inventory aliases, effective SSH destinations and every resolved IPv4
-and IPv6 address against all control-node interface addresses, including LAN,
-VPN and secondary addresses. Reject mixed local and remote answers, ambiguous
-destinations and unresolved identities. Ensure the checked destination matches
-the actual connection even when SSH aliases or overrides are present. Fail
-closed if that cannot be established.
+An installation can use an optional `ssh/config` file with literal OpenSSH
+`Host`, `HostName`, `User`, `Port` and `AddressFamily` directives. The
+action checks the file and calls `ssh -G` on a private copy. If the file is
+absent it uses `ssh -G -F none` and does not inherit ambient SSH files. This
+rules out uninspected routes, proxy commands, includes, executable match
+clauses and arbitrary Ansible SSH arguments. To migrate a simple ambient
+alias, put its permitted settings in the installation file or set the
+effective host and port explicitly in the inventory.
+[OpenSSH configuration](https://man.openbsd.org/ssh_config)
+
+Validation performs DNS resolution through the controller's configured
+resolver. It sends no SSH traffic or host probes. The result reflects the
+controller interfaces and resolver view at validation time. Future remote
+execution must run the same guard immediately before connecting and bind the
+transport to an inspected numeric address, including its scope where
+applicable, and the same SSH user, port and address family. An unchecked DNS
+lookup, alternate connection arguments or ambient SSH config can invalidate
+the result. SSH identity verification and routing through a bastion require
+separate handling before any remote operations are introduced.
 
 ## Trust and access
 

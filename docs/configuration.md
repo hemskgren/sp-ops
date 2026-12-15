@@ -1,8 +1,8 @@
-# Configuration boundaries
+# Configuration and inventory
 
-The authoritative configuration lives outside every automation checkout.
-The intended layout below is relative to an operator-selected external root.
-Only the files in use need to exist.
+Each installation has its own static Ansible inventory. SP-OPS reads one
+installation per validation. Use stable host aliases and put inventory and
+SSH settings outside the checkout.
 
 ```text
 environments/lab/installations/example-a/
@@ -11,30 +11,63 @@ environments/lab/installations/example-a/
     group_vars/all.yml
 ```
 
-The [single-host example](../inventories/examples/single-host) illustrates the
-minimum static inventory and identity. The host alias is stable, the address
-is fictitious and the installation declares schema version 1. No optional
-settings, secret, application, backup, log or PKI directories are required.
-For eventual SSH access add independently verified trust in that installation's
-`ssh/known_hosts` and provide an approved login externally. Private keys stay
-outside the checkout and configuration tree.
+The [single-host example](../inventories/examples/single-host) has the minimum
+files. The [multi-host example](../inventories/examples/multi-host) belongs to a
+different installation. It reuses an alias and adds a service group.
+The checked-in hostnames under `example.invalid` are placeholders. A target
+check requires actual resolution or a literal test address.
 
-The [multi-host example](../inventories/examples/multi-host) belongs to a
-different installation. It reuses an alias safely only when loaded separately.
-The second host also belongs to a service group. The example permits a future
-base capability and disables Docker. Neither action runs. All addresses use
-the reserved example.invalid namespace. Never use these files as live targets.
+## Find the external root and select an installation
 
-## Loading rules for future operations
+Set `SP_OPS_LOCAL` to an absolute, external configuration root or put it in
+a Git-ignored `.env` in the checkout. The environment value wins. If neither
+is set, SP-OPS uses `$XDG_CONFIG_HOME/sp-ops`, with `$HOME/.config/sp-ops` as
+the default. See the [example settings file](../.env.example).
 
-Select exactly one environment and installation and load only its inventory.
-Compare both identities with the requested selection. Resolve variables
-relative to that inventory. A host-specific setting in `host_vars/node-02.yml`
-can override a group default, for example a time source. Give each role its
-own namespaced settings. An overriding dictionary can replace the whole value,
-so declare the capability map in one place and omit unused keys.
+A `.env` can also set `SP_OPS_DEFAULT_ENV` and `SP_OPS_DEFAULT_INSTALLATION`
+for validation. Command selections take precedence. Values are literal, can be
+quoted and may have trailing comments. Files with duplicate or unrecognized
+keys fail validation. Shell commands and expansions are never evaluated.
+Use an absolute path, and keep credentials out of this file.
 
-[.env.example](../.env.example) shows an optional path reference. No file
-is loaded automatically. Never store credentials there. Future local discovery
-may use defaults. Remote selections must be explicit. No operation can mix
-credentials, trust stores or inventory across installations.
+Environment and installation names use lowercase ASCII letters, digits,
+hyphens and underscores, starting with a letter or digit. Select one exact
+inventory host or group each time. Use `managed_hosts` to select the entire
+managed group by name. Empty selections, Ansible patterns, `all` and
+`ungrouped` are rejected.
+
+## Inventory and schema
+
+Use Ansible's static YAML inventory format with a single `all` root and a
+`managed_hosts` group containing all hosts. Additional groups can select
+subsets. An alias can appear in more than one group. Repeated inline variables
+must agree. Host aliases and group names must be distinct.
+
+Declare `sp_ops_schema_version: 1`, `sp_ops_environment` and
+`sp_ops_installation` in `inventory/group_vars/all.yml` or `all.yaml`.
+The two names must match the selected directory. An optional
+`sp_ops_capabilities` map belongs in that same file. Use boolean values.
+The recognized keys are `base`, `admin_access`, `ssh_hardening`, `firewall`,
+`security_updates`, `time_sync`, `logging` and `docker`. Omitted capabilities
+are disabled. A policy may record an enabled capability for future use.
+Every host capability is unavailable for execution in Phase 1B.
+[Capability decision](adr/0004-capabilities.md)
+
+The connection settings accepted in this phase are `ansible_host`,
+`ansible_user`, `ansible_port` and `ansible_connection`. Only `ssh` and
+`ansible.builtin.ssh` are supported. The host alias is the SSH destination
+when `ansible_host` is absent. Use literal values. Ansible applies the usual
+group and host variable precedence, so a port in `host_vars/node-02.yml`
+can override a group port. Use one flat `.yml` or `.yaml` file per known group
+or host in `group_vars` and `host_vars` respectively. The validator rejects
+unrecognized keys, templated connection values and unsafe connection
+overrides before loading the inventory. [Ansible inventory guide](https://docs.ansible.com/projects/ansible/latest/inventory_guide/intro_inventory.html)
+
+The selected root, installation directories and input files must be
+non-writable by group and others. Inventory and SSH paths under the resolved
+root must use regular files and directories without symlinks. The selected
+installation and checkout must be separate directory trees, even when their
+common parent is used as the configuration root. No secrets,
+trust stores, application, backup, log or PKI directories are required for
+validation. Future SSH trust and key custody follow the access ADR.
+[SSH trust and administrative access](adr/0006-access.md)
