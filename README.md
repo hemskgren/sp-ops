@@ -1,0 +1,39 @@
+# SP-OPS
+
+SP-OPS is a generic infrastructure automation project for operators managing
+independent installations over SSH. It uses Ansible Core, a thin Make interface
+and a project-local Python environment managed by uv.
+
+**Current scope — local foundation only.** You can inspect example inventories
+and run offline checks. There are no host operations. Ubuntu 26.04.1 LTS amd64
+is the first planned managed platform. No managed platform or remote capability has
+been qualified.
+
+## Try the local checks
+
+From the checkout with Git, GNU Make, uv and Python 3.14 available, run
+
+```sh
+make help
+make setup
+make lint
+make test
+```
+
+Setup synchronizes the local environment from `uv.lock`. Installation needs
+an accessible index or populated cache. The checks use synthetic files only.
+No SSH credentials, target selection or operational directories are needed.
+
+See [getting started](docs/getting-started.md) for native inventory
+commands and [configuration](docs/configuration.md) for the two examples.
+Keep live inventories, trust records, credentials and logs outside this clone.
+
+## Guide
+
+- [Architecture and decisions](docs/architecture.md)
+- [Updating and compatibility](docs/updating.md)
+- [Operational safety](docs/security.md) and [private reporting](SECURITY.md)
+- [Testing and evidence](docs/testing.md) and [troubleshooting](docs/troubleshooting.md)
+- [Contributing](CONTRIBUTING.md) and [changes](CHANGELOG.md)
+
+SP-OPS is licensed under [Apache-2.0](LICENSE). Dependencies retain their own licenses.

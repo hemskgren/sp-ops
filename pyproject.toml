@@ -1,0 +1,14 @@
+[project]
+name = "sp-ops"
+version = "0.0.0"
+description = "Local tooling for infrastructure automation"
+requires-python = ">=3.14,<3.15"
+license = "Apache-2.0"
+dependencies = ["ansible-core"]
+
+[dependency-groups]
+test = ["pytest", "pyyaml"]
+dev = ["ansible-lint", "yamllint", { include-group = "test" }]
+
+[tool.uv]
+package = false
