@@ -10,6 +10,12 @@ Start with [local setup](docs/getting-started.md). Run applicable
 untested behavior. Include recovery instructions for changes that affect access.
 Follow [SECURITY.md](SECURITY.md) for sensitive reports.
 
-GitHub Issues and Milestones are the intended backlog. After publication,
-reference the relevant issue in proposed changes and attach sanitized evidence
-there. Branch, review, CI, merge and release conventions await approval.
+Track work in GitHub Issues and Milestones. Open a pull request from a
+short-lived branch or a fork, link the relevant issue and include sanitized
+test evidence. Changes to `main` require passing `local-checks` and
+`secret-scan` checks and resolved conversations. The maintainer reviews
+dependency changes before squash-merging them.
+
+The GitHub runner checks the control toolchain and synthetic inventories.
+Record managed-host qualification separately with evidence from an approved
+target.
