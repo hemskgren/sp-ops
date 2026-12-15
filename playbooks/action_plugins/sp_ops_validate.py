@@ -1,4 +1,4 @@
-"""Controller-only validation shared by Make and native Ansible."""
+"""Validate on the controller and optionally inspect one prepared SSH host."""
 
 import ipaddress
 import json
@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import yaml
+from ansible.errors import AnsibleConnectionFailure
+from ansible.playbook.play_context import PlayContext
 from ansible.plugins.action import ActionBase
 
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -488,18 +490,21 @@ def inspect_pins(known_hosts, name, alias):
     return fingerprints
 
 
-def client_arguments(route, address, known_hosts):
+def client_arguments(route, address, known_hosts, baseline=None):
     """Bind the baseline to one previously inspected numeric endpoint."""
+    family = route.family
+    if family == "any":
+        family = "inet6" if ipaddress.ip_address(address).version == 6 else "inet"
     return [
-        "-F", str(SSH_BASELINE),
+        "-F", str(baseline or SSH_BASELINE),
         "-o", f'UserKnownHostsFile="{known_hosts}"',
         "-o", f"HostKeyAlias={host_key_name(route)}",
-        "-o", f"AddressFamily={route.family}",
+        "-o", f"AddressFamily={family}",
         "-p", str(route.port), "-l", route.user, "--", address,
     ]
 
 
-def validate_ssh_trust(installation, snapshot, destinations, routes):
+def validate_ssh_trust(installation, snapshot, destinations, routes, baseline=None):
     directory = installation / "ssh"
     missing = "Missing installation ssh/known_hosts. Register independently verified host keys before SSH validation."
     require(directory.exists() or directory.is_symlink(), missing)
@@ -517,8 +522,9 @@ def validate_ssh_trust(installation, snapshot, destinations, routes):
         name = host_key_name(route)
         fingerprints = inspect_pins(known_hosts, name, alias)
         for address in target["addresses"]:
+            arguments = client_arguments(route, address, known_hosts, baseline)
             output = local_command(
-                ["ssh", "-G", *client_arguments(route, address, known_hosts)],
+                ["/usr/bin/ssh", "-G", *arguments],
                 f"OpenSSH cannot apply SSH baseline v1 for {alias}. Use a supported client with hybrid KEX and WarnWeakCrypto.",
             )
             applied = dict(line.split(" ", 1) for line in output.splitlines() if " " in line)
@@ -529,14 +535,128 @@ def validate_ssh_trust(installation, snapshot, destinations, routes):
                     and applied.get("hostname") == address
                     and applied.get("user") == route.user
                     and applied.get("port") == str(route.port)
-                    and applied.get("addressfamily") == route.family,
+                    and f"AddressFamily={applied.get('addressfamily')}" in arguments,
                     f"Effective SSH settings for {alias} did not preserve the checked route and installation trust.")
         checks.append({"host": alias, "known_hosts_name": name, "fingerprints": fingerprints})
     return {"baseline": "v1", "pins": checks}
 
 
+def ssh_evidence(trace, fingerprints):
+    """Extract native negotiation records without relaying the raw debug trace."""
+    trace = trace.replace("\r\n", "\n")
+    host_key = re.search(r"^debug1: Server host key: ssh-ed25519 (SHA256:[A-Za-z0-9+/]+)$", trace, re.M)
+    auth = re.search(r'^Authenticated to .* using "publickey"\.$', trace, re.M)
+    require(host_key and host_key[1] in fingerprints and auth and host_key.end() < auth.start(),
+            "OpenSSH did not provide complete pinned peer and public-key authentication evidence.")
+    handshake = trace[:host_key.start()]
+    peer = re.search(r"^debug1: Remote protocol version 2\.0, remote software version (OpenSSH_[A-Za-z0-9.]+)", handshake, re.M)
+    kex = re.search(r"^debug1: kex: algorithm: ([\w@.-]+)$", handshake, re.M)
+    ciphers = re.findall(r"^debug1: kex: (server->client|client->server) cipher: ([\w@.-]+) MAC: ([\w@.<>-]+) ", handshake, re.M)
+    require(peer and kex and len(ciphers) == 2
+            and {direction for direction, _, _ in ciphers} == {"server->client", "client->server"},
+            "OpenSSH did not provide complete negotiated policy evidence.")
+    require(not any(line.startswith(("** WARNING:", "Warning:")) for line in trace.splitlines()),
+            "OpenSSH reported a warning. Stop and investigate the installed versions and trust configuration.")
+    return {
+        "peer_openssh": peer[1], "peer_fingerprint": host_key[1], "authentication": "publickey",
+        "key_exchange": kex[1], "host_key_algorithm": "ssh-ed25519",
+        "transport": {direction: {"cipher": cipher, "mac": mac} for direction, cipher, mac in ciphers},
+    }
+
+
+def probe_findings(output):
+    fields = {
+        "os", "version", "architecture", "python", "administration", "cpu", "memory_kib",
+        "root_available_kib", "default_route", "default_route_v6", "dns", "resolver_config", "utc", "clock_synchronized",
+        "openssh-server", "docker.io", "docker-ce", "podman", "ufw", "firewalld",
+        "docker-active", "podman-active", "ufw-active", "firewalld-active", "complete",
+    }
+    findings = {}
+    for line in output.splitlines():
+        name, _, value = line.partition("=")
+        if name in fields and re.fullmatch(r"[a-zA-Z0-9.():+_ ~-]{0,100}", value):
+            require(name not in findings, "The host returned duplicate preflight fields.")
+            findings[name] = value or "unavailable"
+    require(findings.pop("complete", None) == "yes", "The host did not complete the read-only inspection.")
+    errors = []
+    if not (findings.get("os") == "ubuntu" and findings.get("architecture") == "x86_64"
+            and re.match(r"^26\.04\.1(?: |$)", findings.get("version", ""))):
+        errors.append("Expected Ubuntu 26.04.1 LTS amd64. Select a prepared host on the qualified platform.")
+    python = re.fullmatch(r"3\.(\d{1,2})\.\d+", findings.get("python", ""))
+    if not python or not 9 <= int(python[1]) <= 15:
+        errors.append("Ansible Core 2.22 requires target Python 3.9 through 3.15. Prepare /usr/bin/python3 separately.")
+    if findings.get("administration") != "root":
+        errors.append("Non-interactive administration was not verified. Check approved sudo access separately.")
+    warnings = []
+    if findings.get("clock_synchronized") != "yes":
+        warnings.append("Clock synchronization was not confirmed.")
+    if findings.get("dns") != "localhost-resolved":
+        warnings.append("Local name service resolution was not confirmed.")
+    if findings.get("resolver_config") != "present":
+        warnings.append("No nameserver entry was found in the default resolver configuration.")
+    if "present" not in (findings.get("default_route"), findings.get("default_route_v6")):
+        warnings.append("No default route was found in the default IPv4 or IPv6 routing table.")
+    for name in ("docker.io", "docker-ce", "podman", "ufw", "firewalld"):
+        if findings.get(name, "unavailable") != "unavailable" or findings.get(f"{name}-active") == "active":
+            warnings.append(f"Review existing {name} installation or service before later changes.")
+    return findings, errors, warnings
+
+
+def run_preflight(loader, snapshot, host, route, destination, pins):
+    addresses = destination["addresses"]
+    require(len(addresses) == 1, "Preflight needs one inspected address. Select a literal address or narrow AddressFamily.")
+    address, = addresses
+    try:
+        version = subprocess.run(["/usr/bin/ssh", "-V"], capture_output=True, text=True, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InvalidConfiguration("Cannot inspect the local OpenSSH client.") from exc
+    client_version = re.search(r"OpenSSH_[\w.]+", version.stderr + version.stdout)
+    require(client_version, "Cannot identify the local OpenSSH client version.")
+
+    # Explicit SSH options precede the connection plugin's defaults. The
+    # plugin receives only vetted options and never reads the original inventory.
+    args = client_arguments(route, address, snapshot / "known_hosts", snapshot / "baseline")
+    connection = loader.get("ansible.builtin.ssh", PlayContext())
+    require(connection is not None, "Ansible's built-in SSH connection plugin is unavailable. Run make setup.")
+    connection.set_options(direct={
+        "host": address, "ssh_executable": "/usr/bin/ssh",
+        "ssh_args": shlex.join([
+            "-v", "-T", "-a", "-x", "-o", "ClearAllForwardings=yes",
+            "-o", "PreferredAuthentications=publickey", "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=2", *args[:-2],
+        ]),
+        "ssh_common_args": "", "ssh_extra_args": "", "host_key_checking": True,
+        "password_mechanism": "disable", "reconnection_retries": 0, "timeout": 10, "use_tty": False,
+    })
+    script = (CHECKOUT / "playbooks/preflight-probe.sh").read_text(encoding="utf-8")
+    require(resolve_destinations([host], {host: route}) == [destination],
+            "The destination changed after inspection. Verify DNS and local routes before retrying.")
+    try:
+        status, output, error = connection.exec_command(
+            "/usr/bin/timeout 35 /bin/sh -c " + shlex.quote(script), sudoable=False,
+        )
+    except AnsibleConnectionFailure as exc:
+        trace = str(exc)
+        if "Host key verification failed" in trace or "HOST IDENTIFICATION HAS CHANGED" in trace:
+            message = "SSH host key verification failed. Confirm the presented identity independently before changing any pin."
+        elif "Permission denied" in trace or "Too many authentication failures" in trace:
+            message = "SSH administrator authentication failed. Confirm the selected user and existing Ed25519 key or agent."
+        elif "no matching" in trace:
+            message = "SSH could not negotiate baseline v1. Check the prepared server's native SSH policy and version."
+        else:
+            message = "SSH connection failed. Check reachability, the selected port and the prepared server."
+        raise InvalidConfiguration(message) from exc
+    finally:
+        connection.close()
+    require(status == 0, "SSH connected but the read-only inspection failed or timed out. Check the remote shell and system tools.")
+    evidence = ssh_evidence(error.decode(errors="replace"), pins)
+    findings, errors, warnings = probe_findings(output.decode(errors="replace"))
+    return {"controller_openssh": client_version[0], "ssh": evidence, "host": findings,
+            "warnings": warnings, "prerequisite_errors": errors}
+
+
 class ActionModule(ActionBase):
-    """This action only invokes local inventory, resolver and inspection tools."""
+    """Guard the transport before any preflight command can run."""
 
     _supports_check_mode = True
     TRANSFERS_FILES = False
@@ -554,6 +674,11 @@ class ActionModule(ActionBase):
             target = args.get("target", os.environ.get("SP_OPS_TARGET", ""))
             ssh_mode = os.environ.get("SP_OPS_VALIDATE_SSH", "")
             require(ssh_mode in {"", "0", "1"}, "SP_OPS_VALIDATE_SSH must be 0 or 1.")
+            preflight = os.environ.get("SP_OPS_PREFLIGHT", "")
+            require(preflight in {"", "0", "1"}, "SP_OPS_PREFLIGHT must be 0 or 1.")
+            require(preflight != "1" or (not self._task.check_mode and not requested),
+                    "Preflight requires an explicit normal run and no capability selection.")
+            report = None
             with tempfile.TemporaryDirectory(prefix="sp-ops-inventory-") as directory:
                 snapshot = Path(directory)
                 declared, enabled = snapshot_inventory(
@@ -565,13 +690,26 @@ class ActionModule(ActionBase):
                 config = ssh_config(install, snapshot)
                 effective = effective_ssh_settings(inventory["_meta"]["hostvars"], config)
                 destinations = resolve_destinations(hosts, effective)
-                trust = validate_ssh_trust(install, snapshot, destinations, effective) if ssh_mode == "1" else None
+                trust = None
+                if preflight == "1":
+                    require(list(hosts) == [target], "Preflight requires the exact alias of one inventory host.")
+                    baseline = snapshot / "baseline"
+                    baseline.write_bytes(SSH_BASELINE.read_bytes())
+                    trust = validate_ssh_trust(install, snapshot, destinations, effective, baseline)
+                    report = run_preflight(self._shared_loader_obj.connection_loader, snapshot, target,
+                                           effective[target], destinations[0], trust["pins"][0]["fingerprints"])
+                elif ssh_mode == "1":
+                    trust = validate_ssh_trust(install, snapshot, destinations, effective)
             result.update(changed=False, selection={
                 "environment": environment, "installation": installation, "target": target,
                 "hosts": destinations, "enabled_capabilities": enabled,
             })
             if trust is not None:
                 result["selection"]["ssh_trust"] = trust
+            if report is not None:
+                result["selection"]["preflight"] = report
+                if report["prerequisite_errors"]:
+                    result.update(failed=True, msg="One or more mandatory preflight prerequisites are missing.")
         except InvalidConfiguration as exc:
             result.update(failed=True, changed=False, msg=str(exc))
         return result

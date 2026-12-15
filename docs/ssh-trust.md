@@ -61,6 +61,23 @@ key presentation, login and algorithm negotiation are checked in Phase 1C.2.
 The existing `make validate` remains available for a configuration check
 before registration.
 
+## Reuse the administrator key
+
+Use an existing Ed25519 key if the prepared account already accepts it.
+Use `ssh-add -l -E sha256` to list the keys available through your agent
+and `ssh-keygen -l -E sha256 -f /path/to/administrator-key.pub` to identify
+the public key. If needed, load the existing private key locally with
+`ssh-add /path/to/administrator-key`. Where many agent identities are
+available, use a dedicated agent session with only the required key loaded.
+If the public key is missing on the server, have the operator install it
+through their established console or access workflow.
+
+Preflight uses the normal OpenSSH default identity files and inherits
+`SSH_AUTH_SOCK` for local authentication. Host-specific settings in a
+personal SSH config are outside the guarded transport. Keep private keys
+outside the checkout and never transfer them to the host. See
+[host preflight](getting-started.md#inspect-a-prepared-host).
+
 ## Handle changed host keys
 
 Treat an unknown key or mismatch as a stop condition on connection. When

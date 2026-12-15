@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added guarded, read-only host preflight through the native Ansible SSH
+  transport, with negotiated SSH evidence and Python-free diagnostics.
+
 - Added local SSH readiness validation for prepared servers with independently
   verified OpenSSH pins and a versioned client cryptographic baseline.
 

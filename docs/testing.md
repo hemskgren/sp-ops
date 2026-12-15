@@ -9,6 +9,7 @@
 | `test` | `.venv/bin/python -m pytest -q` | Synthetic inventory, target guards, Git exclusions and update/replacement tests |
 | `lint` | Commands below | Example inventories, collection manifest and validation play |
 | `validate-ssh` | `SP_OPS_VALIDATE_SSH=1 sh playbooks/validate-local.sh` with the native selection variables | Local SSH pin and client policy validation |
+| `preflight` | `SP_OPS_PREFLIGHT=1 sh playbooks/validate-local.sh` with the native selection variables | Read-only inspection of one approved host |
 
 Run the two lint commands from the checkout with the project tools on PATH.
 
@@ -26,7 +27,13 @@ directories. The native play uses Ansible Core's local RPC socket, so tests
 need permission to create local Unix sockets on the controller.
 SSH readiness tests use disposable keys, `ssh-keygen -F` and `ssh -G`
 to check installation isolation, exact pin matching and the effective
-baseline. Peer negotiation and remote failures are separate tests.
+baseline. When a disposable loopback OpenSSH service can start, tests use
+the actual Ansible SSH connection plugin, a temporary ssh-agent and
+disposable keys to check negotiation and authentication failures. The
+production controller exclusion is exercised separately through Make and
+the native launcher. Missing Python and administration checks use
+synthetic probe results. Checkout update and replacement tests compare
+the external trust state byte for byte.
 
 ## Local qualification results
 
