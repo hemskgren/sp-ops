@@ -8,6 +8,7 @@
 | `setup` | `uv sync --locked` | Synchronize the project environment |
 | `test` | `.venv/bin/python -m pytest -q` | Synthetic inventory, target guards, Git exclusions and update/replacement tests |
 | `lint` | Commands below | Example inventories, collection manifest and validation play |
+| `validate-ssh` | `SP_OPS_VALIDATE_SSH=1 sh playbooks/validate-local.sh` with the native selection variables | Local SSH pin and client policy validation |
 
 Run the two lint commands from the checkout with the project tools on PATH.
 
@@ -23,6 +24,9 @@ both entry points and use synthetic interface and DNS results for negative
 cases. Git update tests use temporary repositories and configuration
 directories. The native play uses Ansible Core's local RPC socket, so tests
 need permission to create local Unix sockets on the controller.
+SSH readiness tests use disposable keys, `ssh-keygen -F` and `ssh -G`
+to check installation isolation, exact pin matching and the effective
+baseline. Peer negotiation and remote failures are separate tests.
 
 ## Local qualification results
 

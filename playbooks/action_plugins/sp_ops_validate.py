@@ -11,11 +11,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 from ansible.plugins.action import ActionBase
 
 CHECKOUT = Path(__file__).resolve().parents[2]
+SSH_BASELINE = CHECKOUT / "playbooks/ssh-baseline-v1.conf"
 SCHEMA_VERSION = 1
 # Phase 1B recognizes the planned capabilities. No managed-host actions ship.
 CAPABILITIES = {
@@ -43,6 +45,14 @@ SSH_KEYS = {"host", "hostname", "port", "user", "addressfamily"}
 
 class InvalidConfiguration(ValueError):
     """Report an expected validation failure without dumping configuration."""
+
+
+class SshRoute(NamedTuple):
+    input_host: str
+    destination: str
+    port: int
+    family: str
+    user: str
 
 
 class StaticYaml(yaml.SafeLoader):
@@ -394,7 +404,9 @@ def effective_ssh_settings(hostvars, config):
         endpoint = (destination.casefold().rstrip("."), int(port))
         require(endpoint not in endpoints, f"Duplicate SSH destination for {alias}. Use one alias per effective host and port.")
         endpoints.add(endpoint)
-        settings_by_host[alias] = (host, destination, int(port), family)
+        user = effective.get("user")
+        require(user, f"Cannot establish an effective SSH user for {alias}.")
+        settings_by_host[alias] = SshRoute(host, destination, int(port), family, user)
     return settings_by_host
 
 
@@ -408,7 +420,7 @@ def resolve_destinations(hosts, effective):
     result = []
     endpoints = set()
     for alias in hosts:
-        host, destination, port, family = effective[alias]
+        host, destination, port, family, _ = effective[alias]
         for value in (alias, host, destination):
             normalized = value.casefold().rstrip(".")
             require(normalized not in names and not normalized.endswith(".localhost"),
@@ -431,17 +443,96 @@ def resolve_destinations(hosts, effective):
         require(not any(local_or_unsafe(address, controller) for _, address, _ in addresses),
                 f"Local or unsafe SSH destination rejected for {alias}. Check all DNS answers and SSH HostName aliases.")
         selected_family = {"inet": socket.AF_INET, "inet6": socket.AF_INET6}.get(family)
-        usable = {address for af, address, sockaddr in addresses
+        usable = [(address, sockaddr) for af, address, sockaddr in addresses
                   if (selected_family is None or af == selected_family)
-                  and (af != socket.AF_INET6 or not address.is_link_local or sockaddr[3])}
+                  and (af != socket.AF_INET6 or not address.is_link_local or sockaddr[3])]
         require(usable, f"No address matches the SSH AddressFamily for {alias}.")
-        endpoints_for_host = {(address, port) for address in usable}
+        endpoints_for_host = {(address, port) for address, _ in usable}
         require(not endpoints_for_host & endpoints,
                 f"Duplicate SSH destination for {alias}. Use one alias per effective address and port.")
         endpoints.update(endpoints_for_host)
+        # Compare normalized addresses for safety, but keep the resolver's
+        # numeric spelling and scope for a later OpenSSH connection.
+        numeric = {
+            f"{sockaddr[0].split('%', 1)[0]}%{sockaddr[3]}"
+            if len(sockaddr) == 4 and sockaddr[3] else sockaddr[0]
+            for _, sockaddr in usable
+        }
         result.append({"host": alias, "destination": destination, "port": port,
-                       "addresses": sorted(str(address) for address in usable)})
+                       "addresses": sorted(numeric)})
     return result
+
+
+def host_key_name(route):
+    name = route.destination.lower().rstrip(".")
+    return name if route.port == 22 else f"[{name}]:{route.port}"
+
+
+def inspect_pins(known_hosts, name, alias):
+    lookup = ["ssh-keygen", "-F", name, "-f", str(known_hosts)]
+    missing = f"No usable pin for {alias} ({name}). Add its independently verified Ed25519 host key to ssh/known_hosts."
+    matches = local_command(lookup, missing)
+    entries = [line.split(maxsplit=3) for line in matches.splitlines() if line and not line.startswith("#")]
+    require(entries, missing)
+    for fields in entries:
+        # OpenSSH finds matches and supports hashed names. Require explicit
+        # host pins instead of accepting wildcard or CA trust for this policy.
+        require(len(fields) >= 3 and fields[1] == "ssh-ed25519"
+                and (fields[0].startswith("|1|") or fields[0].lower() == name),
+                f"Unsupported pin for {alias} ({name}). Use individual, literal or hashed Ed25519 host entries.")
+    output = local_command(lookup + ["-l", "-E", "sha256"], missing)
+    fingerprints = [fields[2] for line in output.splitlines() if not line.startswith("#")
+                    and len(fields := line.split(maxsplit=3)) >= 3 and fields[1] == "ED25519"
+                    and fields[2].startswith("SHA256:")]
+    require(len(fingerprints) == len(entries), missing)
+    return fingerprints
+
+
+def client_arguments(route, address, known_hosts):
+    """Bind the baseline to one previously inspected numeric endpoint."""
+    return [
+        "-F", str(SSH_BASELINE),
+        "-o", f'UserKnownHostsFile="{known_hosts}"',
+        "-o", f"HostKeyAlias={host_key_name(route)}",
+        "-o", f"AddressFamily={route.family}",
+        "-p", str(route.port), "-l", route.user, "--", address,
+    ]
+
+
+def validate_ssh_trust(installation, snapshot, destinations, routes):
+    directory = installation / "ssh"
+    missing = "Missing installation ssh/known_hosts. Register independently verified host keys before SSH validation."
+    require(directory.exists() or directory.is_symlink(), missing)
+    read_directory(directory)
+    source = directory / "known_hosts"
+    require(source.exists() or source.is_symlink(), missing)
+    known_hosts = snapshot / "known_hosts"
+    # Keep the inspected pins and the client's trust input identical. This
+    # private copy disappears before the controller-only action returns.
+    known_hosts.write_text(read_text(source), encoding="utf-8")
+    checks = []
+    for target in destinations:
+        alias = target["host"]
+        route = routes[alias]
+        name = host_key_name(route)
+        fingerprints = inspect_pins(known_hosts, name, alias)
+        for address in target["addresses"]:
+            output = local_command(
+                ["ssh", "-G", *client_arguments(route, address, known_hosts)],
+                f"OpenSSH cannot apply SSH baseline v1 for {alias}. Use a supported client with hybrid KEX and WarnWeakCrypto.",
+            )
+            applied = dict(line.split(" ", 1) for line in output.splitlines() if " " in line)
+            require(applied.get("stricthostkeychecking") in {"yes", "true"}
+                    and applied.get("userknownhostsfile") == str(known_hosts)
+                    and applied.get("globalknownhostsfile") == "none"
+                    and applied.get("hostkeyalias") == name
+                    and applied.get("hostname") == address
+                    and applied.get("user") == route.user
+                    and applied.get("port") == str(route.port)
+                    and applied.get("addressfamily") == route.family,
+                    f"Effective SSH settings for {alias} did not preserve the checked route and installation trust.")
+        checks.append({"host": alias, "known_hosts_name": name, "fingerprints": fingerprints})
+    return {"baseline": "v1", "pins": checks}
 
 
 class ActionModule(ActionBase):
@@ -461,6 +552,8 @@ class ActionModule(ActionBase):
             )
             requested = args.get("capabilities", os.environ.get("SP_OPS_CAPABILITIES", ""))
             target = args.get("target", os.environ.get("SP_OPS_TARGET", ""))
+            ssh_mode = os.environ.get("SP_OPS_VALIDATE_SSH", "")
+            require(ssh_mode in {"", "0", "1"}, "SP_OPS_VALIDATE_SSH must be 0 or 1.")
             with tempfile.TemporaryDirectory(prefix="sp-ops-inventory-") as directory:
                 snapshot = Path(directory)
                 declared, enabled = snapshot_inventory(
@@ -472,10 +565,13 @@ class ActionModule(ActionBase):
                 config = ssh_config(install, snapshot)
                 effective = effective_ssh_settings(inventory["_meta"]["hostvars"], config)
                 destinations = resolve_destinations(hosts, effective)
+                trust = validate_ssh_trust(install, snapshot, destinations, effective) if ssh_mode == "1" else None
             result.update(changed=False, selection={
                 "environment": environment, "installation": installation, "target": target,
                 "hosts": destinations, "enabled_capabilities": enabled,
             })
+            if trust is not None:
+                result["selection"]["ssh_trust"] = trust
         except InvalidConfiguration as exc:
             result.update(failed=True, changed=False, msg=str(exc))
         return result

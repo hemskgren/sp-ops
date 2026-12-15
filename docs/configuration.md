@@ -69,5 +69,6 @@ root must use regular files and directories without symlinks. The selected
 installation and checkout must be separate directory trees, even when their
 common parent is used as the configuration root. No secrets,
 trust stores, application, backup, log or PKI directories are required for
-validation. Future SSH trust and key custody follow the access ADR.
-[SSH trust and administrative access](adr/0006-access.md)
+inventory validation. SSH readiness adds the selected installation's
+`ssh/known_hosts` with independently verified host public keys.
+[SSH trust workflow](ssh-trust.md)

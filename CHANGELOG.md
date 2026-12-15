@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added local SSH readiness validation for prepared servers with independently
+  verified OpenSSH pins and a versioned client cryptographic baseline.
+
 - Added external installation and target validation through Make and native
   Ansible, including local controller protections and SSH destination checks.
 

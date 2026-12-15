@@ -47,6 +47,21 @@ forms use the same `SP_OPS_LOCAL` and optional `.env` defaults. Validation
 checks configuration, machine identity and local name resolution. The result
 does not establish SSH trust, privileges or port reachability.
 
+## Validate SSH readiness
+
+After the operator prepares the server and registers the independently
+verified host key in the installation's `ssh/known_hosts`, use the same
+selection with the trust check.
+
+```sh
+make validate-ssh ENV=lab INSTALLATION=example-a TARGET=node-01
+```
+
+For the native launcher, set `SP_OPS_VALIDATE_SSH=1` along with the same
+`SP_OPS_ENV`, `SP_OPS_INSTALLATION` and `SP_OPS_TARGET` variables. This check
+uses `ssh-keygen` and `ssh -G` locally. See the
+[trust workflow](ssh-trust.md) and [client policy](ssh-cryptography.md).
+
 ## Inspect the shipped examples
 
 These inventory commands inspect the synthetic groups independently of

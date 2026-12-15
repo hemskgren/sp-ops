@@ -15,5 +15,6 @@ env -i "PATH=$PATH" LC_ALL=C.UTF-8 \
     "SP_OPS_LOCAL=${SP_OPS_LOCAL-}" "SP_OPS_ENV=${SP_OPS_ENV-}" \
     "SP_OPS_INSTALLATION=${SP_OPS_INSTALLATION-}" "SP_OPS_TARGET=${SP_OPS_TARGET-}" \
     "SP_OPS_CAPABILITIES=${SP_OPS_CAPABILITIES-}" \
+    "SP_OPS_VALIDATE_SSH=${SP_OPS_VALIDATE_SSH-}" \
     "ANSIBLE_CONFIG=$checkout/playbooks/validation.cfg" "ANSIBLE_HOME=$scratch/ansible" \
     "$checkout/.venv/bin/ansible-playbook" -i localhost, "$checkout/playbooks/validate.yml"

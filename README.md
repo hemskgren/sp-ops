@@ -4,7 +4,7 @@ SP-OPS is a generic infrastructure automation project for operators managing
 independent installations over SSH. It uses Ansible Core, a thin Make interface
 and a project-local Python environment managed by uv.
 
-**Current scope — local configuration and target validation.** Ubuntu
+**Current scope — local configuration, target and SSH trust validation.** Ubuntu
 26.04.1 LTS amd64 is the first planned managed platform. Managed-host
 qualification and operations are future work.
 

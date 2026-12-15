@@ -57,6 +57,7 @@ def playbook_env(scratch, external, target, *, environment="lab", installation="
         "SP_OPS_INSTALLATION": installation,
         "SP_OPS_TARGET": target,
         "SP_OPS_CAPABILITIES": "",
+        "SP_OPS_VALIDATE_SSH": "",
     }
 
 
@@ -243,7 +244,9 @@ def controller(monkeypatch):
                                           "::ffff:192.0.2.10", "0.0.0.0", "::", "224.0.0.1"])
 def test_local_destinations_rejected(controller, destination):
     with pytest.raises(validation.InvalidConfiguration, match="Control-node|Local or unsafe"):
-        validation.resolve_destinations(["node-01"], {"node-01": (destination, destination, 22, "any")})
+        validation.resolve_destinations(["node-01"], {"node-01": validation.SshRoute(
+            destination, destination, 22, "any", "operator",
+        )})
 
 
 def resolver_records(*addresses):
@@ -252,19 +255,19 @@ def resolver_records(*addresses):
             for address in addresses]
 
 
+def synthetic_route(name, family="any"):
+    return validation.SshRoute(name, name, 22, family, "operator")
+
+
 def test_mixed_dns_rejected_even_with_ipv4_ssh(controller, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: resolver_records("192.0.2.20", "2001:db8::10"))
     with pytest.raises(validation.InvalidConfiguration, match="all DNS answers"):
-        validation.resolve_destinations(
-            ["node-01"], {"node-01": ("alias.example.invalid", "alias.example.invalid", 22, "inet")},
-        )
+        validation.resolve_destinations(["node-01"], {"node-01": synthetic_route("alias.example.invalid", "inet")})
 
 
 def test_same_lan_and_vpn_are_allowed(controller, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: resolver_records("192.0.2.20", "2001:db8::20"))
-    result = validation.resolve_destinations(
-        ["node-01"], {"node-01": ("alias.example.invalid", "alias.example.invalid", 22, "any")},
-    )
+    result = validation.resolve_destinations(["node-01"], {"node-01": synthetic_route("alias.example.invalid")})
     assert result[0]["addresses"] == ["192.0.2.20", "2001:db8::20"]
 
 
@@ -274,14 +277,12 @@ def test_unresolved_host_fails_safely(controller, monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", unresolvable)
     with pytest.raises(validation.InvalidConfiguration, match="Cannot resolve"):
-        validation.resolve_destinations(
-            ["node-01"], {"node-01": ("alias.example.invalid", "alias.example.invalid", 22, "any")},
-        )
+        validation.resolve_destinations(["node-01"], {"node-01": synthetic_route("alias.example.invalid")})
 
 
 def test_overlapping_dns_results_are_rejected(controller, monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: resolver_records("192.0.2.20"))
-    effective = {f"node-{index}": (name, name, 22, "any")
+    effective = {f"node-{index}": synthetic_route(name)
                  for index, name in enumerate(("first.example.invalid", "second.example.invalid"))}
     with pytest.raises(validation.InvalidConfiguration, match="Duplicate SSH destination"):
         validation.resolve_destinations(effective, effective)
@@ -290,10 +291,10 @@ def test_overlapping_dns_results_are_rejected(controller, monkeypatch):
 def test_effective_ssh_alias_and_port(tmp_path, controller):
     ssh_dir = tmp_path / "ssh"
     ssh_dir.mkdir(mode=0o700)
-    write(ssh_dir / "config", "Host dispatch\n  HostName 192.0.2.10\n  Port 2222\n")
+    write(ssh_dir / "config", "Host dispatch\n  HostName 192.0.2.10\n  Port 2222\n  User operator\n")
     config = validation.ssh_config(tmp_path, tmp_path)
     checked = validation.effective_ssh_settings({"node-01": {"ansible_host": "dispatch", "ansible_port": 2200}}, config)
-    assert checked["node-01"] == ("dispatch", "192.0.2.10", 2200, "any")
+    assert checked["node-01"] == validation.SshRoute("dispatch", "192.0.2.10", 2200, "any", "operator")
     with pytest.raises(validation.InvalidConfiguration, match="Local or unsafe"):
         validation.resolve_destinations(checked, checked)
     with pytest.raises(validation.InvalidConfiguration, match="Duplicate SSH destination"):
