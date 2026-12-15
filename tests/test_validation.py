@@ -377,7 +377,15 @@ def git(cwd, *args):
 
 def test_checkout_update_preserves_external_settings(tmp_path):
     external = tmp_path / "external"
-    synthetic_installation(external)
+    inventory = synthetic_installation(external)
+    ssh = inventory.parent / "ssh"
+    ssh.mkdir(mode=0o700)
+    key = ssh / "test-host"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key],
+                   check=True, capture_output=True, timeout=15)
+    write(ssh / "known_hosts", "192.0.2.21 " + key.with_suffix(".pub").read_text())
+    key.unlink()
+    key.with_suffix(".pub").unlink()
     original = {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()}
     source = tmp_path / "source"
     source.mkdir()
@@ -391,6 +399,7 @@ def test_checkout_update_preserves_external_settings(tmp_path):
     git(tmp_path, "clone", "-q", "--no-local", str(source), str(checkout))
     (checkout / ".venv").symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
     env = playbook_env(tmp_path, "", "node-01", environment="", installation="")
+    env["SP_OPS_VALIDATE_SSH"] = "1"
     config = f'SP_OPS_LOCAL="{external}"\nSP_OPS_DEFAULT_ENV=lab\nSP_OPS_DEFAULT_INSTALLATION=example-a\n'
     write(checkout / ".env", config)
     before = native(checkout, env)

@@ -60,8 +60,9 @@ and recovery path working during migration.
 
 Review the policy file, documentation and tests together when adjusting the
 baseline. Check native algorithm support on the target OS before adopting a
-new baseline. Phase 1C.2 will report the native OpenSSH versions and verify
-the effective and actually negotiated settings on approved prepared servers.
+new baseline. Host preflight reports native OpenSSH versions and the
+algorithms actually negotiated. Live qualification requires an approved
+prepared server.
 OPS-002 owns server policy and access-preserving validation and recovery.
 An SP-OPS update alone changes no managed host configuration.
 

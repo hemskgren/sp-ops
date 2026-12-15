@@ -62,6 +62,41 @@ For the native launcher, set `SP_OPS_VALIDATE_SSH=1` along with the same
 uses `ssh-keygen` and `ssh -G` locally. See the
 [trust workflow](ssh-trust.md) and [client policy](ssh-cryptography.md).
 
+## Inspect a prepared host
+
+After approving a connection to one prepared host, run the local SSH
+readiness check, then use its exact inventory alias for preflight.
+
+```sh
+make preflight ENV=lab INSTALLATION=example-a TARGET=node-01
+```
+
+The equivalent native launcher command uses the same Ansible action and
+guards.
+
+```sh
+SP_OPS_PREFLIGHT=1 SP_OPS_ENV=lab SP_OPS_INSTALLATION=example-a \
+  SP_OPS_TARGET=node-01 sh playbooks/validate-local.sh
+```
+
+Preflight requires one effective numeric address. Set a literal destination
+or use the installation's permitted OpenSSH `AddressFamily` directive when
+that yields one address. Leave capability selection empty. Preflight runs
+one fresh SSH session and reports the authenticated peer, negotiated
+algorithms, native OpenSSH versions, platform, Python, administration and
+basic system facts. Routes, local resolver status, time synchronization and
+package or service conflicts are informational. The name-service check uses
+`localhost` and the resolver configuration locally on the host. External
+DNS reachability is outside the check.
+
+Connection failure, a platform mismatch, missing or unsupported Python at
+`/usr/bin/python3`, or unavailable non-interactive administration returns a
+failure status. The shell probe still returns basic facts when Python is
+missing. Check any password-required sudo access interactively through an
+approved, independently trusted session. Record it separately. The
+non-interactive check ignores existing sudo timestamps. Keep diagnostics
+private.
+
 ## Inspect the shipped examples
 
 These inventory commands inspect the synthetic groups independently of

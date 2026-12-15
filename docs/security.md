@@ -31,13 +31,14 @@ effective host and port explicitly in the inventory.
 
 Validation performs DNS resolution through the controller's configured
 resolver. It sends no SSH traffic or host probes. The result reflects the
-controller interfaces and resolver view at validation time. Future remote
-execution must run the same guard immediately before connecting and bind the
-transport to an inspected numeric address, including its scope where
-applicable, and the same SSH user, port and address family. An unchecked DNS
-lookup, alternate connection arguments or ambient SSH config can invalidate
-the result. SSH identity verification and routing through a bastion require
-separate handling before any remote operations are introduced.
+controller interfaces and resolver view at validation time. Preflight reruns
+the destination guard immediately before the native Ansible SSH connection.
+It binds one inspected numeric address, including scope, user, port, address
+family and a private copy of the inspected baseline and trust file. The
+explicit profile, fixed arguments and cleared Ansible environment exclude
+ambient SSH config, proxies, reused sessions and forwarding. Future write
+paths must enforce the same guard on their actual transport. Bastions
+require separate qualification.
 
 ## Trust and access
 
@@ -45,7 +46,7 @@ The prepared server already has working administrative SSH access. Before any
 connection, use strict host key verification against the selected
 installation's independently verified OpenSSH pins. The local trust check
 uses the versioned profile to inspect the exact numeric route and pin scope.
-Unknown or changed keys must stop a future connection. Replacement requires
+Unknown or changed keys stop preflight. Replacement requires
 independent verification. [Trust workflow](ssh-trust.md) ·
 [Client cryptographic baseline](ssh-cryptography.md)
 
