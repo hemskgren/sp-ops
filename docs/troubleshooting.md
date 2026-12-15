@@ -13,6 +13,8 @@
 | Unknown target or duplicate destination | Use one exact alias or group. Check conflicting host definitions, inventory ports and installation SSH aliases. |
 | Local, unsafe or unresolved SSH destination | Check controller interface addresses with `ip -j address show`. Correct the inventory or SSH alias and resolve all DNS answers before retrying. |
 | Unsupported SSH setting | Use the documented installation SSH directives. Remove proxies, includes and Ansible SSH argument overrides. |
+| Missing or unusable host pin | Check the selected installation's `ssh/known_hosts` and the effective name and port. Register a separately verified Ed25519 public key. [Trust workflow](ssh-trust.md) |
+| Client cannot apply SSH baseline v1 | Use the supported native OpenSSH build for the controller. Check supported algorithms with `ssh -Q kex` and review the [baseline](ssh-cryptography.md). |
 | Unexpected operational file in a diff | Stop publication. Remove the file from the proposed changes, preserve it externally and follow the [security policy](../SECURITY.md). |
 
 Never solve a setup failure by redirecting automation to the control node,

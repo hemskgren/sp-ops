@@ -41,11 +41,13 @@ separate handling before any remote operations are introduced.
 
 ## Trust and access
 
-Use strict SSH host key checking with a separate trust store per installation.
-Compare a candidate fingerprint with an independently authenticated source
-before approving registration. Stop on unknown or changed keys. Reverify a
-replacement separately. Preserve trusted entries across runs. Allow sudo via
-approved passwordless access or interactive privilege prompts.
+The prepared server already has working administrative SSH access. Before any
+connection, use strict host key verification against the selected
+installation's independently verified OpenSSH pins. The local trust check
+uses the versioned profile to inspect the exact numeric route and pin scope.
+Unknown or changed keys must stop a future connection. Replacement requires
+independent verification. [Trust workflow](ssh-trust.md) ·
+[Client cryptographic baseline](ssh-cryptography.md)
 
 Use per-installation Vault credentials only where secrets are needed. Restrict
 file permissions, suppress logs and diffs for sensitive tasks, avoid persistent
