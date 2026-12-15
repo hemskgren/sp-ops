@@ -6,19 +6,23 @@
 | --- | --- | --- |
 | `help` | Read the Makefile | Local command list |
 | `setup` | `uv sync --locked` | Synchronize the project environment |
-| `test` | `.venv/bin/python -m pytest -q` | Synthetic YAML, native inventory loading and Git exclusions |
-| `lint` | Commands below | Five YAML files including the collection manifest |
+| `test` | `.venv/bin/python -m pytest -q` | Synthetic inventory, target guards, Git exclusions and update/replacement tests |
+| `lint` | Commands below | Example inventories, collection manifest and validation play |
 
 Run the two lint commands from the checkout with the project tools on PATH.
 
 ```sh
-.venv/bin/yamllint inventories/examples requirements.yml
-PATH="$PWD/.venv/bin:$PATH" .venv/bin/ansible-lint --offline requirements.yml inventories/examples/*/*.yml inventories/examples/*/*/*.yml
+.venv/bin/yamllint inventories/examples playbooks/validate.yml requirements.yml
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/ansible-lint --offline requirements.yml inventories/examples/*/*.yml inventories/examples/*/*/*.yml playbooks/validate.yml
 ```
 
 The [inventory checks](getting-started.md) use `ansible-inventory --list`
 to compare group membership and effective host variables with each fixture.
-They make no host connections and provide no operational target protection.
+They make no host connections. Validator tests exercise the local play through
+both entry points and use synthetic interface and DNS results for negative
+cases. Git update tests use temporary repositories and configuration
+directories. The native play uses Ansible Core's local RPC socket, so tests
+need permission to create local Unix sockets on the controller.
 
 ## Local qualification results
 
@@ -57,8 +61,7 @@ Support is a policy decision. Enablement is per installation and execution
 requires separate selection. Track results with revision, platform, test scope
 and limitations. Keep private diagnostics outside public evidence.
 
-Future checks include negative selection and access cases, clean checkout
-replacement, isolated public CI and secret scanning. Only separately approved
+Future checks include negative SSH access cases. Only separately approved
 disposable machines can supply initial operational qualification. Include
 recovery, independent access, repeated runs and multi-host isolation before
 qualifying disruptive operations. Check-mode predictions have limits and
