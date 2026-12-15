@@ -24,4 +24,4 @@ validate: export SP_OPS_INSTALLATION := $(value INSTALLATION)
 validate: export SP_OPS_TARGET := $(value TARGET)
 validate: export SP_OPS_CAPABILITIES := $(value CAPABILITIES)
 validate:
-	.venv/bin/ansible-playbook -i localhost, playbooks/validate.yml
+	/bin/sh playbooks/validate-local.sh

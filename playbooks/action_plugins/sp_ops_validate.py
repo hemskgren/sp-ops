@@ -67,23 +67,34 @@ def require(condition, message):
         raise InvalidConfiguration(message)
 
 
-def read_path(path, *, directory=False):
-    """Check selected configuration paths before inspecting their contents."""
+def read_directory(path):
+    """Check selected configuration directories before walking them."""
     try:
         mode = path.lstat().st_mode
     except OSError as exc:
         raise InvalidConfiguration(f"Missing or inaccessible {path.name}. Check the selected configuration layout.") from exc
-    check_type = stat.S_ISDIR if directory else stat.S_ISREG
-    require(check_type(mode), f"{path.name} must be a regular {'directory' if directory else 'file'} without symlinks.")
+    require(stat.S_ISDIR(mode), f"{path.name} must be a directory without symlinks.")
     require(not mode & 0o022, f"Unsafe permissions on {path.name}. Remove group and other write access.")
     return path
 
 
 def read_text(path):
     try:
-        return read_path(path).read_text(encoding="utf-8")
+        # Inspect the opened file and refuse symlinks at open time. Nonblocking
+        # open also avoids waiting on a FIFO substituted for a file.
+        with open(path, encoding="utf-8", opener=open_config_file) as stream:
+            mode = os.fstat(stream.fileno()).st_mode
+            require(stat.S_ISREG(mode), f"{path.name} must be a regular file.")
+            require(not mode & 0o022, f"Unsafe permissions on {path.name}. Remove group and other write access.")
+            return stream.read()
     except (OSError, UnicodeError) as exc:
-        raise InvalidConfiguration(f"Cannot read {path.name} as UTF-8. Check permission and encoding.") from exc
+        raise InvalidConfiguration(
+            f"Cannot read {path.name} as UTF-8. Use a regular file without symlinks and check permissions."
+        ) from exc
+
+
+def open_config_file(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
 def dot_env(path):
@@ -124,9 +135,11 @@ def external_installation(environment, installation, root_setting, checkout=CHEC
     except (OSError, RuntimeError, ValueError) as exc:
         raise InvalidConfiguration("Cannot find the external configuration root. Set SP_OPS_LOCAL or create the default directory.") from exc
     require(not root.is_relative_to(checkout), "Move the operational configuration outside the automation checkout.")
-    path = read_path(root, directory=True)
+    path = read_directory(root)
     for name in ("environments", environment, "installations", installation):
-        path = read_path(path / name, directory=True)
+        path = read_directory(path / name)
+    require(not path.is_relative_to(checkout) and not checkout.is_relative_to(path),
+            "Keep the selected installation separate from the automation checkout.")
     return path, environment, installation
 
 
@@ -240,7 +253,7 @@ def snapshot_inventory(source, snapshot, environment, installation, requested):
         directory = source / folder
         if folder == "host_vars" and not directory.exists() and not directory.is_symlink():
             continue
-        read_path(directory, directory=True)
+        read_directory(directory)
         (snapshot / folder).mkdir()
         seen = set()
         try:
@@ -278,13 +291,17 @@ def local_command(command, message, **kwargs):
 def load_inventory(snapshot):
     # A separate native inventory loader uses only the validated snapshot and
     # built-in YAML and inventory-relative vars plugins.
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("ANSIBLE_") and key not in {"PYTHONPATH", "PYTHONHOME"}}
     config = snapshot / "ansible.cfg"
     config.touch()
-    env.update(ANSIBLE_CONFIG=str(config), ANSIBLE_HOME=str(snapshot / ".ansible"),
-               ANSIBLE_INVENTORY_ENABLED="ansible.builtin.yaml", ANSIBLE_VARS_ENABLED="ansible.builtin.host_group_vars",
-               ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED="True")
+    env = {
+        "PATH": os.defpath,
+        "LC_ALL": "C.UTF-8",
+        "ANSIBLE_CONFIG": str(config),
+        "ANSIBLE_HOME": str(snapshot / ".ansible"),
+        "ANSIBLE_INVENTORY_ENABLED": "ansible.builtin.yaml",
+        "ANSIBLE_VARS_ENABLED": "ansible.builtin.host_group_vars",
+        "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED": "True",
+    }
     output = local_command(
         [str(Path(sys.executable).with_name("ansible-inventory")), "-i", str(snapshot / "hosts.yml"), "--list"],
         "Ansible could not load the static inventory. Check group definitions and run make setup.", cwd=snapshot, env=env,
@@ -322,7 +339,7 @@ def ssh_config(installation, snapshot):
     ssh_dir = installation / "ssh"
     if not ssh_dir.exists() and not ssh_dir.is_symlink():
         return "none"
-    path = read_path(ssh_dir, directory=True) / "config"
+    path = read_directory(ssh_dir) / "config"
     if not path.exists() and not path.is_symlink():
         return "none"
     text = read_text(path)
@@ -447,7 +464,7 @@ class ActionModule(ActionBase):
             with tempfile.TemporaryDirectory(prefix="sp-ops-inventory-") as directory:
                 snapshot = Path(directory)
                 declared, enabled = snapshot_inventory(
-                    read_path(install / "inventory", directory=True), snapshot,
+                    read_directory(install / "inventory"), snapshot,
                     environment, installation, requested,
                 )
                 inventory = load_inventory(snapshot)

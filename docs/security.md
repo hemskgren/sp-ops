@@ -3,9 +3,12 @@
 ## Local target validation
 
 The validation play runs on the controller. It checks the external inventory
-and shows the exact host or group selected. It restricts native inventory
-loading to a temporary copy of validated static YAML and inventory-relative
-variables. Invalid or inconsistent selections fail before SSH inspection.
+and shows the exact host or group selected. Both supported entry points
+start Ansible in a private temporary directory with fixed configuration and
+an explicit environment. The outer play uses the built-in host-list inventory
+for localhost and leaves inventory vars plugins disabled. The action loads
+the inspected static YAML and inventory-relative variables from a temporary
+copy. Invalid or inconsistent selections fail before SSH inspection.
 
 The action compares controller hostnames and exact IPv4 and IPv6 interface
 addresses with the intended destination. It rejects local connection
@@ -29,9 +32,11 @@ effective host and port explicitly in the inventory.
 Validation performs DNS resolution through the controller's configured
 resolver. It sends no SSH traffic or host probes. The result reflects the
 controller interfaces and resolver view at validation time. Future remote
-execution must enforce the same guard, use the same inspected routing
-settings and revalidate the destination before connecting. Routing through a
-bastion, DNS changes after validation and SSH identity verification require
+execution must run the same guard immediately before connecting and bind the
+transport to an inspected numeric address, including its scope where
+applicable, and the same SSH user, port and address family. An unchecked DNS
+lookup, alternate connection arguments or ambient SSH config can invalidate
+the result. SSH identity verification and routing through a bastion require
 separate handling before any remote operations are introduced.
 
 ## Trust and access

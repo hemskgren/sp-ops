@@ -15,9 +15,6 @@ import yaml
 from playbooks.action_plugins import sp_ops_validate as validation
 
 ROOT = Path(__file__).resolve().parents[1]
-ANSIBLE = Path(sys.executable).with_name("ansible-playbook")
-
-
 def write(path, text):
     path.write_text(text, encoding="utf-8")
     path.chmod(0o600)
@@ -65,7 +62,7 @@ def playbook_env(scratch, external, target, *, environment="lab", installation="
 
 def native(checkout, env):
     return subprocess.run(
-        [ANSIBLE, "-i", "localhost,", "playbooks/validate.yml"],
+        ["/bin/sh", "playbooks/validate-local.sh"],
         cwd=checkout, env=env, text=True, capture_output=True, timeout=30,
     )
 
@@ -134,10 +131,18 @@ def test_symlink_and_write_permissions(tmp_path):
         take_snapshot(inventory, tmp_path / "second")
 
 
+def test_installation_cannot_overlap_checkout(tmp_path):
+    root = tmp_path / "external"
+    installation = synthetic_installation(root).parent
+    with pytest.raises(validation.InvalidConfiguration, match="selected installation separate"):
+        validation.external_installation("lab", "example-a", str(root), installation)
+
+
 @pytest.mark.parametrize(("content", "message"), [
     ("bad: [\n", "Invalid static YAML"),
     ("sp_ops_schema_version: 1\nsp_ops_schema_version: 1\n", "Invalid static YAML"),
     ("sp_ops_schema_version: &v 1\nexample: *v\n", "Invalid static YAML"),
+    ("sp_ops_schema_version: !unsafe 1\n", "Invalid static YAML"),
     ("sp_ops_schema_version: true\n", "Unsupported or missing configuration schema"),
     ("sp_ops_schema_version: 99\n", "Unsupported or missing configuration schema"),
     ("sp_ops_schema_version: 1\nsp_ops_installation: other\n", "Installation identity mismatch"),
@@ -334,6 +339,22 @@ def test_native_guard_rejects_controller_before_contact(tmp_path):
     assert "unreachable=0" in result.stdout
 
 
+def test_both_entry_points_ignore_ambient_ansible_startup_settings(tmp_path):
+    external = tmp_path / "external"
+    synthetic_installation(external)
+    env = playbook_env(tmp_path, external, "node-01")
+    write(Path(env["ANSIBLE_CONFIG"]), "[defaults\n")
+    env.update(ANSIBLE_INVENTORY_ENABLED="ansible.builtin.yaml",
+               ANSIBLE_STDOUT_CALLBACK="fixture_missing_callback")
+    result = native(ROOT, env)
+    assert result.returncode == 0 and "192.0.2.21" in result.stdout, result.stdout + result.stderr
+    result = subprocess.run(
+        ["make", "validate", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-01"],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0 and "192.0.2.21" in result.stdout, result.stdout + result.stderr
+
+
 def test_make_target_input_is_data(tmp_path):
     external = tmp_path / "external"
     synthetic_installation(external)
@@ -367,6 +388,7 @@ def test_checkout_update_preserves_external_settings(tmp_path):
     git(source, "commit", "-qm", "Initial validation fixture")
     checkout = tmp_path / "checkout"
     git(tmp_path, "clone", "-q", "--no-local", str(source), str(checkout))
+    (checkout / ".venv").symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
     env = playbook_env(tmp_path, "", "node-01", environment="", installation="")
     config = f'SP_OPS_LOCAL="{external}"\nSP_OPS_DEFAULT_ENV=lab\nSP_OPS_DEFAULT_INSTALLATION=example-a\n'
     write(checkout / ".env", config)
@@ -387,6 +409,7 @@ def test_checkout_update_preserves_external_settings(tmp_path):
     assert (checkout / ".env").read_text() == config
     replacement = tmp_path / "replacement"
     git(tmp_path, "clone", "-q", "--no-local", str(source), str(replacement))
+    (replacement / ".venv").symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
     write(replacement / ".env", config)
     recreated = native(replacement, env)
     assert recreated.returncode == 0, recreated.stdout + recreated.stderr

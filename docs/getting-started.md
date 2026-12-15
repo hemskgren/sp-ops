@@ -32,13 +32,14 @@ unset for normal validation. A comma-separated capability selection is
 checked independently and fails for unknown, disabled or unavailable
 capabilities. No Phase 1B command executes them.
 
-The native equivalent runs the same controller-only Ansible action. The
-external inventory is loaded by the action. Keep the play's inventory set
-to the controller as shown.
+The native launcher runs the same controller-only Ansible play as Make.
+It sets up a temporary Ansible home and runs `ansible-playbook -i localhost,`
+with the checked-in validation configuration. Use the launcher so ambient
+Ansible configuration and plugin settings cannot change the run.
 
 ```sh
 SP_OPS_ENV=lab SP_OPS_INSTALLATION=example-a SP_OPS_TARGET=node-01 \
-  .venv/bin/ansible-playbook -i localhost, playbooks/validate.yml
+  sh playbooks/validate-local.sh
 ```
 
 Use `SP_OPS_CAPABILITIES` for the native form of `CAPABILITIES`. The two

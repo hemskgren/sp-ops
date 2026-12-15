@@ -65,7 +65,9 @@ overrides before loading the inventory. [Ansible inventory guide](https://docs.a
 
 The selected root, installation directories and input files must be
 non-writable by group and others. Inventory and SSH paths under the resolved
-root must use regular files and directories without symlinks. No secrets,
+root must use regular files and directories without symlinks. The selected
+installation and checkout must be separate directory trees, even when their
+common parent is used as the configuration root. No secrets,
 trust stores, application, backup, log or PKI directories are required for
 validation. Future SSH trust and key custody follow the access ADR.
 [SSH trust and administrative access](adr/0006-access.md)
