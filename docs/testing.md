@@ -11,12 +11,13 @@
 | `validate-ssh` | `SP_OPS_VALIDATE_SSH=1 sh playbooks/validate-local.sh` with the native selection variables | Local SSH pin and client policy validation |
 | `preflight` | `SP_OPS_PREFLIGHT=1 sh playbooks/validate-local.sh` with the native selection variables | Read-only inspection of one approved host |
 | `preflight-interactive` | Append `--ask-become-pass` to the native preflight command in a terminal | Read-only inspection with an Ansible sudo password prompt |
+| `provision` | `sh playbooks/validate-local.sh provision` with explicit selection variables | Guarded base role. Use `CHECK=1` or native `--check` for preview. |
 
 Run the two lint commands from the checkout with the project tools on PATH.
 
 ```sh
-.venv/bin/yamllint inventories/examples playbooks/validate.yml requirements.yml
-PATH="$PWD/.venv/bin:$PATH" .venv/bin/ansible-lint --offline requirements.yml inventories/examples/*/*.yml inventories/examples/*/*/*.yml playbooks/validate.yml
+.venv/bin/yamllint inventories/examples playbooks/*.yml playbooks/roles requirements.yml
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/ansible-lint --offline requirements.yml inventories/examples/*/*.yml inventories/examples/*/*/*.yml playbooks/*.yml playbooks/roles
 ```
 
 The [inventory checks](getting-started.md) use `ansible-inventory --list`
@@ -39,6 +40,12 @@ and destination changes before escalation. A pseudo-terminal test exercises
 the native Ansible prompt through Make and verifies secret input is hidden.
 Checkout update and replacement tests compare the external trust state byte
 for byte.
+
+The base role tests route real Ansible modules through disposable SSH and
+substitute a package backend in the temporary checkout. They verify check
+mode, a single install, an unchanged repeat, and zero package writes when
+scope, preflight, destination or the package plan is rejected. They make no
+changes to the controller package database or to an operational host.
 
 ## Local qualification results
 

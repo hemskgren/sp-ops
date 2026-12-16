@@ -4,9 +4,10 @@ SP-OPS is a generic infrastructure automation project for operators managing
 independent installations over SSH. It uses Ansible Core, a thin Make interface
 and a project-local Python environment managed by uv.
 
-**Current scope — local configuration and SSH trust validation, and read-only
-host preflight.** Ubuntu 26.04.1 LTS amd64 is the initial managed platform
-candidate. Live qualification remains pending.
+**Current scope — local configuration and SSH trust validation, read-only
+host preflight, and opt-in base package provisioning.** Ubuntu 26.04.1 LTS
+amd64 is the initial managed platform. Live base provisioning qualification
+remains pending.
 
 ## Try the local checks
 
@@ -30,6 +31,8 @@ selected external installation without connecting to it.
 Keep live inventories, trust records, credentials and logs outside this clone.
 Run [host preflight](docs/getting-started.md#inspect-a-prepared-host) only
 after approving an inspection of the selected host.
+Review [base provisioning](docs/base-provisioning.md) before approving any
+package change.
 
 ## Guide
 

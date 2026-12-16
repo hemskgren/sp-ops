@@ -1,0 +1,67 @@
+---
+- name: Read the installed ACL package state
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, --show, "--showformat=${db:Status-Status}", acl]
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  failed_when: >-
+    sp_ops_base_acl.stdout is not defined or sp_ops_base_acl.rc not in [0, 1]
+  register: sp_ops_base_acl
+
+- name: Prepare and apply the ACL package transaction
+  when: sp_ops_base_acl.stdout != "installed"
+  environment:
+    LC_ALL: C
+  block:
+    - name: Simulate the ACL package install with existing APT metadata
+      ansible.builtin.command:
+        argv: [/usr/bin/apt-get, --simulate, --no-upgrade, --no-remove,
+               --no-install-recommends, install, acl]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_base_simulation
+
+    - name: Require a plan limited to the ACL package
+      ansible.builtin.assert:
+        that:
+          - sp_ops_base_install_lines | length == 1
+          - sp_ops_base_install_lines[0] is match('^Inst acl ')
+          - sp_ops_base_configure_lines | length == 1
+          - sp_ops_base_configure_lines[0] is match('^Conf acl ')
+          - >-
+            sp_ops_base_simulation.stdout_lines | select('match', '^Remv ')
+            | list | length == 0
+        fail_msg: >-
+          APT must propose only installing and configuring acl.
+          Check package metadata and pending package operations separately.
+      vars:
+        sp_ops_base_install_lines: >-
+          {{ sp_ops_base_simulation.stdout_lines
+             | select('match', '^Inst ') | list }}
+        sp_ops_base_configure_lines: >-
+          {{ sp_ops_base_simulation.stdout_lines
+             | select('match', '^Conf ') | list }}
+      changed_when: ansible_check_mode
+
+    - name: Install the ACL package
+      ansible.builtin.command:
+        argv: [/usr/bin/apt-get, --assume-yes, --no-upgrade, --no-remove,
+               --no-install-recommends, install, acl]
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Verify the ACL package is installed
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/dpkg-query
+          - --show
+          - "--showformat=${db:Status-Status}"
+          - acl
+        expand_argument_vars: false
+      changed_when: false
+      failed_when: >-
+        sp_ops_base_verified.rc != 0 or
+        sp_ops_base_verified.stdout != "installed"
+      register: sp_ops_base_verified
+      when: not ansible_check_mode

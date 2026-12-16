@@ -1,0 +1,38 @@
+---
+- name: Qualify the explicit provisioning scope
+  hosts: localhost
+  connection: ansible.builtin.local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Validate the capability request and run guarded preflight
+      sp_ops_validate:
+        provision: true
+      register: sp_ops_plan
+
+    - name: Show the provisioning scope
+      ansible.builtin.debug:
+        var: sp_ops_plan.selection
+
+    - name: Add the inspected host to the private run
+      ansible.builtin.add_host:
+        name: "{{ sp_ops_plan.selection.target }}"
+        groups: sp_ops_provision_target
+        ansible_become: >-
+          {{ 'sudo_transport' in sp_ops_plan.selection.preflight.ssh }}
+      changed_when: false
+
+- name: Provision the selected base package
+  hosts: sp_ops_provision_target
+  connection: sp_ops_guarded_ssh
+  gather_facts: false
+  any_errors_fatal: true
+  become: true
+  become_method: ansible.builtin.sudo
+  become_user: root
+  become_flags: "-H -S -n -k"
+  vars:
+    ansible_become_exe: /usr/bin/sudo
+    ansible_python_interpreter: /usr/bin/python3
+  roles:
+    - sp_ops_base

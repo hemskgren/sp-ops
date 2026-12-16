@@ -23,9 +23,9 @@ from ansible.plugins.loader import become_loader
 CHECKOUT = Path(__file__).resolve().parents[2]
 SSH_BASELINE = CHECKOUT / "playbooks/ssh-baseline-v1.conf"
 SCHEMA_VERSION = 1
-# Phase 1B recognizes the planned capabilities. No managed-host actions ship.
+# Recognize planned capabilities and expose only those implemented.
 CAPABILITIES = {
-    "base": False,
+    "base": True,
     "admin_access": False,
     "ssh_hardening": False,
     "firewall": False,
@@ -602,25 +602,34 @@ def probe_findings(output):
     return findings, errors, warnings
 
 
-def guarded_ssh_command(loader, snapshot, host, route, destination, command, *, become_password=None):
-    address, = destination["addresses"]
+def guarded_ssh_options(route, address, snapshot, *, trace=False):
     # Explicit SSH options precede the connection plugin's defaults. The
     # plugin receives only vetted options and never reads the original inventory.
     args = client_arguments(route, address, snapshot / "known_hosts", snapshot / "baseline")
-    play_context = PlayContext()
-    play_context.no_log = become_password is not None
-    connection = loader.get("ansible.builtin.ssh", play_context)
-    require(connection is not None, "Ansible's built-in SSH connection plugin is unavailable. Run make setup.")
-    connection.set_options(direct={
+    return {
         "host": address, "ssh_executable": "/usr/bin/ssh",
         "ssh_args": shlex.join([
-            "-v", "-T", "-a", "-x", "-o", "ClearAllForwardings=yes",
+            *(["-v"] if trace else []), "-T", "-a", "-x", "-o", "ClearAllForwardings=yes",
             "-o", "PreferredAuthentications=publickey", "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=2", *args[:-2],
         ]),
         "ssh_common_args": "", "ssh_extra_args": "", "host_key_checking": True,
         "password_mechanism": "disable", "reconnection_retries": 0, "timeout": 10, "use_tty": False,
-    })
+    }
+
+
+def revalidate_route(host, route, destination):
+    require(resolve_destinations([host], {host: route}) == [destination],
+            "The destination changed after inspection. Verify DNS and local routes before retrying.")
+
+
+def guarded_ssh_command(loader, snapshot, host, route, destination, command, *, become_password=None):
+    address, = destination["addresses"]
+    play_context = PlayContext()
+    play_context.no_log = become_password is not None
+    connection = loader.get("ansible.builtin.ssh", play_context)
+    require(connection is not None, "Ansible's built-in SSH connection plugin is unavailable. Run make setup.")
+    connection.set_options(direct=guarded_ssh_options(route, address, snapshot, trace=True))
     try:
         if become_password is not None:
             sudo = become_loader.get("ansible.builtin.sudo")
@@ -631,8 +640,7 @@ def guarded_ssh_command(loader, snapshot, host, route, destination, command, *, 
             })
             connection.set_become_plugin(sudo)
             command = sudo.build_become_command(command, connection._shell)
-        require(resolve_destinations([host], {host: route}) == [destination],
-                "The destination changed after inspection. Verify DNS and local routes before retrying.")
+        revalidate_route(host, route, destination)
         return connection.exec_command(command, sudoable=become_password is not None)
     except AnsibleConnectionFailure as exc:
         if become_password is not None:
@@ -686,6 +694,13 @@ def run_preflight(loader, snapshot, host, route, destination, pins, *, become_pa
             "warnings": warnings, "prerequisite_errors": errors}
 
 
+def provision_snapshot():
+    directory = os.environ.get("SP_OPS_RUN_DIR")
+    require(os.environ.get("SP_OPS_OPERATION") == "provision" and directory,
+            "Provisioning requires the SP-OPS launcher. Use make provision or the documented native command.")
+    return read_directory(Path(directory)) / "provision"
+
+
 class ActionModule(ActionBase):
     """Guard the transport before any preflight command can run."""
 
@@ -696,18 +711,24 @@ class ActionModule(ActionBase):
         result = super().run(tmp, task_vars)
         args = self._task.args
         try:
-            install, environment, installation = external_installation(
-                args.get("environment", os.environ.get("SP_OPS_ENV", "")),
-                args.get("installation", os.environ.get("SP_OPS_INSTALLATION", "")),
-                args.get("root", os.environ.get("SP_OPS_LOCAL", "")),
-            )
+            provision = args.get("provision", False)
+            environment = args.get("environment", os.environ.get("SP_OPS_ENV", ""))
+            installation = args.get("installation", os.environ.get("SP_OPS_INSTALLATION", ""))
             requested = args.get("capabilities", os.environ.get("SP_OPS_CAPABILITIES", ""))
             target = args.get("target", os.environ.get("SP_OPS_TARGET", ""))
+            if provision:
+                require(environment and installation and target and requested,
+                        "Provisioning requires explicit ENV, INSTALLATION, TARGET and CAPABILITIES.")
+                approved_snapshot = provision_snapshot()
+            install, environment, installation = external_installation(
+                environment, installation,
+                args.get("root", os.environ.get("SP_OPS_LOCAL", "")),
+            )
             ssh_mode = os.environ.get("SP_OPS_VALIDATE_SSH", "")
             require(ssh_mode in {"", "0", "1"}, "SP_OPS_VALIDATE_SSH must be 0 or 1.")
             preflight = os.environ.get("SP_OPS_PREFLIGHT", "")
             require(preflight in {"", "0", "1"}, "SP_OPS_PREFLIGHT must be 0 or 1.")
-            require(preflight != "1" or (not self._task.check_mode and not requested),
+            require(provision or preflight != "1" or (not self._task.check_mode and not requested),
                     "Preflight requires an explicit normal run and no capability selection.")
             report = None
             with tempfile.TemporaryDirectory(prefix="sp-ops-inventory-") as directory:
@@ -722,19 +743,30 @@ class ActionModule(ActionBase):
                 effective = effective_ssh_settings(inventory["_meta"]["hostvars"], config)
                 destinations = resolve_destinations(hosts, effective)
                 trust = None
-                if preflight == "1":
-                    require(list(hosts) == [target], "Preflight requires the exact alias of one inventory host.")
+                if provision or preflight == "1":
+                    require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
+                    if provision:
+                        require(requested.strip() == "base", "Select CAPABILITIES=base for this provisioning play.")
                     baseline = snapshot / "baseline"
                     baseline.write_bytes(SSH_BASELINE.read_bytes())
                     trust = validate_ssh_trust(install, snapshot, destinations, effective, baseline)
+                    pins = trust["pins"][0]["fingerprints"]
+                    if provision:
+                        require(len(set(pins)) == 1, "Provisioning requires one independently verified peer key.")
                     # The CLI owns the prompt. Never source a password from
                     # the external inventory, an environment variable or a file.
                     become_password = ""
                     if context.CLIARGS.get("become_ask_pass"):
                         become_password = self._play_context.become_pass or ""
                     report = run_preflight(self._shared_loader_obj.connection_loader, snapshot, target,
-                                           effective[target], destinations[0], trust["pins"][0]["fingerprints"],
-                                           become_password=become_password)
+                                           effective[target], destinations[0], pins, become_password=become_password)
+                    if provision and not report["prerequisite_errors"]:
+                        approved_snapshot.mkdir(mode=0o700)
+                        for item in ("baseline", "known_hosts"):
+                            (approved_snapshot / item).write_bytes((snapshot / item).read_bytes())
+                        (approved_snapshot / "route.json").write_text(json.dumps({
+                            "host": target, "route": effective[target], "destination": destinations[0],
+                        }), encoding="utf-8")
                 elif ssh_mode == "1":
                     trust = validate_ssh_trust(install, snapshot, destinations, effective)
             result.update(changed=False, selection={
@@ -743,6 +775,11 @@ class ActionModule(ActionBase):
             })
             if trust is not None:
                 result["selection"]["ssh_trust"] = trust
+            if provision:
+                result["selection"].update(
+                    capabilities=["base"], mode="check" if self._task.check_mode else "apply",
+                    intended_change="Install the acl package if it is missing, using existing APT metadata.",
+                )
             if report is not None:
                 result["selection"]["preflight"] = report
                 if report["prerequisite_errors"]:

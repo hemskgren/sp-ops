@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added opt-in base provisioning for the Ubuntu ACL tools, including a
+  preview and guarded, idempotent application on a single selected host.
+
 - Added an interactive Ansible sudo prompt for guarded, read-only host
   preflight alongside the default passwordless check.
 
@@ -18,5 +21,3 @@
   tests and architectural decisions.
 - Locked the control toolchain and added native Ansible inventory loading to
   the local tests. Use `make setup` to synchronize the project environment.
-- No operational capability, supported managed platform or configuration
-  migration is included.
