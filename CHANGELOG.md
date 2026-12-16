@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added an interactive Ansible sudo prompt for guarded, read-only host
+  preflight alongside the default passwordless check.
+
 - Added guarded, read-only host preflight through the native Ansible SSH
   transport, with negotiated SSH evidence and Python-free diagnostics.
 

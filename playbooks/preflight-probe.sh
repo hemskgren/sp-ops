@@ -7,7 +7,7 @@ emit os "$(release ID)"
 emit version "$(release VERSION)"
 emit architecture "$(uname -m)"
 emit python "$(/usr/bin/python3 -I -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null)"
-if [ "$(id -u)" = 0 ] || [ "$(sudo -n -k /usr/bin/id -u 2>/dev/null)" = 0 ]; then
+if [ "$(id -u)" = 0 ]; then
     emit administration root
 else
     emit administration unavailable

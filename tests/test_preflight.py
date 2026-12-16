@@ -1,7 +1,13 @@
 """Preflight guards and the native Ansible/OpenSSH transport."""
 
+import errno
 import getpass
+import os
+import pty
+import select
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -11,6 +17,8 @@ import pytest
 from test_validation import ROOT, native, playbook_env, synthetic_installation, write
 from playbooks.action_plugins import sp_ops_validate as validation
 from ansible.plugins.loader import connection_loader, init_plugin_loader
+
+FIXTURE_REPLY = "synthetic-phrase"
 
 
 def key(path):
@@ -37,6 +45,32 @@ def ssh_service(tmp_path, monkeypatch, ansible_plugins, case):
     public = key(host_key)
     identity = tmp_path / "operator"
     authorized = write(tmp_path / "authorized", key(identity))
+    unprivileged = case in {"passwordless", "password-protected", "wrong-sudo", "missing-sudo", "sudo-route-drift"}
+    remote = write(tmp_path / "remote", f"""#!/usr/bin/python3
+import os
+import shlex
+import sys
+
+command = shlex.split(os.environ["SSH_ORIGINAL_COMMAND"])
+if command[0] == "/usr/bin/timeout":
+    print("os=ubuntu\\nversion=26.04.1 LTS\\narchitecture=x86_64\\npython=3.14.4")
+    print("administration=" + {"'unavailable'" if unprivileged else "'root'"})
+    print("complete=yes")
+    sys.exit(0)
+assert command[0] == "/usr/bin/sudo" and "-k" in command
+assert command[command.index("-u") + 1] == "root"
+assert command[-2] == "-c" and command[-1].endswith(" ; /usr/bin/id -u")
+assert {FIXTURE_REPLY!r} not in os.environ["SSH_ORIGINAL_COMMAND"]
+if {case!r} != "passwordless":
+    if "-n" in command:
+        sys.exit("sudo: a password is required")
+    sys.stderr.write(command[command.index("-p") + 1])
+    sys.stderr.flush()
+    answer = sys.stdin.readline().rstrip("\\n")
+    if answer != {FIXTURE_REPLY!r}:
+        sys.exit("Sorry, try again.")
+print(command[-1].split()[1] + "\\n0")
+""")
     config = write(tmp_path / "sshd_config", f"""ListenAddress 127.0.0.1
 Port {port}
 HostKey {host_key}
@@ -46,7 +80,7 @@ UsePAM no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PidFile {tmp_path / 'sshd.pid'}
-ForceCommand printf 'os=ubuntu\\nversion=26.04.1 LTS\\narchitecture=x86_64\\npython=3.14.4\\nadministration=root\\ncomplete=yes\\n'
+ForceCommand /usr/bin/python3 {shlex.quote(str(remote))}
 """)
     if case == "incompatible":
         with config.open("a") as server_config:
@@ -115,12 +149,43 @@ def test_disposable_transport(ssh_service, monkeypatch, case):
             validation.run_preflight(connection_loader, snapshot, "node-01", route, destination, pins)
 
 
-def test_minimal_python_and_privilege_findings():
+@pytest.mark.parametrize("case", ["passwordless", "password-protected", "wrong-sudo", "missing-sudo", "sudo-route-drift"])
+def test_guarded_sudo_transport(ssh_service, monkeypatch, case):
+    route, public, snapshot = ssh_service
+    name = validation.host_key_name(route)
+    write(snapshot / "known_hosts", f"{name} {public}")
+    write(snapshot / "baseline", validation.SSH_BASELINE.read_text() + "\nIdentityFile none\n")
+    pins = validation.inspect_pins(snapshot / "known_hosts", name, "node-01")
+    destination = {"host": "node-01", "addresses": ["127.0.0.1"]}
+    resolutions = []
+
+    def resolve(*_):
+        resolutions.append(destination)
+        return [] if case == "sudo-route-drift" and len(resolutions) == 2 else [destination]
+
+    monkeypatch.setattr(validation, "resolve_destinations", resolve)
+    password = {"password-protected": FIXTURE_REPLY, "wrong-sudo": "incorrect-phrase"}.get(case, "")
+    if case == "sudo-route-drift":
+        with pytest.raises(validation.InvalidConfiguration, match="destination changed"):
+            validation.run_preflight(connection_loader, snapshot, "node-01", route, destination, pins)
+    else:
+        result = validation.run_preflight(connection_loader, snapshot, "node-01", route, destination, pins,
+                                          become_password=password)
+        assert FIXTURE_REPLY not in repr(result) and "incorrect-phrase" not in repr(result)
+        if case in {"missing-sudo", "wrong-sudo"}:
+            assert result["prerequisite_errors"] and result["host"]["administration"] == "unavailable"
+        else:
+            assert not result["prerequisite_errors"] and result["host"]["administration"] == "root"
+            assert result["ssh"]["sudo_transport"]["peer_fingerprint"] in pins
+    assert len(resolutions) == 2
+
+
+def test_minimal_python_findings():
     facts, errors, warnings = validation.probe_findings(
         "os=ubuntu\nversion=26.04.1 LTS\narchitecture=x86_64\n"
         "python=\nadministration=unavailable\nfirewalld-active=active\ncomplete=yes\n")
     assert facts["python"] == "unavailable"
-    assert len(errors) == 2 and "Python" in errors[0] and "sudo" in errors[1]
+    assert len(errors) == 1 and "Python" in errors[0]
     assert any("firewalld" in warning for warning in warnings)
 
 
@@ -134,6 +199,76 @@ def test_preflight_guards_before_connection(tmp_path):
     result = subprocess.run(["make", "preflight", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-01"], cwd=ROOT, env=env,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 2 and "unsafe SSH destination rejected" in result.stdout
+
+def test_interactive_preflight_requires_a_terminal(tmp_path):
+    external = tmp_path / "external"
+    synthetic_installation(external)
+    result = subprocess.run(
+        ["make", "preflight-interactive", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-01"],
+        cwd=ROOT, env=playbook_env(tmp_path, external, "node-01"),
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2 and "from a terminal" in result.stderr
+
+
+@pytest.mark.parametrize("case", ["password-protected"])
+def test_make_interactive_uses_ansible_terminal_prompt(ssh_service, tmp_path):
+    route, public, _ = ssh_service
+    install = synthetic_installation(tmp_path / "external", hosts={
+        "node-01": {"ansible_host": "127.0.0.1", "ansible_port": route.port, "ansible_user": route.user},
+    }).parent
+    (install / "ssh").mkdir(mode=0o700)
+    write(install / "ssh/known_hosts", f"[127.0.0.1]:{route.port} {public}")
+    checkout = tmp_path / "checkout"
+    shutil.copytree(ROOT / "playbooks", checkout / "playbooks", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(ROOT / "Makefile", checkout / "Makefile")
+    (checkout / ".venv").symlink_to(ROOT / ".venv", target_is_directory=True)
+    with (checkout / "playbooks/action_plugins/sp_ops_validate.py").open("a") as fixture:
+        # Permit only the disposable loopback fixture in this temporary
+        # checkout. The real controller guard is tested on the normal entry point.
+        fixture.write(f"""
+
+def resolve_destinations(hosts, effective):
+    assert list(hosts) == ["node-01"]
+    assert effective["node-01"].destination == "127.0.0.1"
+    assert effective["node-01"].port == {route.port}
+    return [{{"host": "node-01", "destination": "127.0.0.1", "port": {route.port}, "addresses": ["127.0.0.1"]}}]
+""")
+    env = playbook_env(tmp_path, tmp_path / "external", "node-01")
+    args = ["make", "preflight-interactive", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-01"]
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.chdir(checkout)
+        os.execvpe(args[0], args, env)
+
+    output = bytearray()
+    replied = False
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline and select.select([terminal], [], [], deadline - time.monotonic())[0]:
+            try:
+                chunk = os.read(terminal, 4096)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if not chunk:
+                break
+            output.extend(chunk)
+            if not replied and b"BECOME password:" in output:
+                os.write(terminal, FIXTURE_REPLY.encode() + b"\n")
+                replied = True
+        else:
+            os.killpg(pid, signal.SIGKILL)
+            pytest.fail("Interactive preflight did not finish in time")
+    finally:
+        os.close(terminal)
+        _, status = os.waitpid(pid, 0)
+    assert replied, "Ansible did not prompt for become"
+    assert FIXTURE_REPLY.encode() not in output, "The synthetic sudo password was echoed"
+    assert os.waitstatus_to_exitcode(status) == 0, output.decode(errors="replace")
+    assert b'"sudo_transport"' in output
+
 
 
 @pytest.mark.parametrize(("target", "message"), [

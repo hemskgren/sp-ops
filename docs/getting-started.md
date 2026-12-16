@@ -82,20 +82,34 @@ SP_OPS_PREFLIGHT=1 SP_OPS_ENV=lab SP_OPS_INSTALLATION=example-a \
 Preflight requires one effective numeric address. Set a literal destination
 or use the installation's permitted OpenSSH `AddressFamily` directive when
 that yields one address. Leave capability selection empty. Preflight runs
-one fresh SSH session and reports the authenticated peer, negotiated
+fresh SSH sessions and reports the authenticated peer, negotiated
 algorithms, native OpenSSH versions, platform, Python, administration and
 basic system facts. Routes, local resolver status, time synchronization and
 package or service conflicts are informational. The name-service check uses
 `localhost` and the resolver configuration locally on the host. External
 DNS reachability is outside the check.
 
-Connection failure, a platform mismatch, missing or unsupported Python at
-`/usr/bin/python3`, or unavailable non-interactive administration returns a
-failure status. The shell probe still returns basic facts when Python is
-missing. Check any password-required sudo access interactively through an
-approved, independently trusted session. Record it separately. The
-non-interactive check ignores existing sudo timestamps. Keep diagnostics
-private.
+Use `make preflight` for direct root access or passwordless sudo. If the
+account requires a sudo password, run this from a terminal on the controller.
+
+```sh
+make preflight-interactive ENV=lab INSTALLATION=example-a TARGET=node-01
+```
+
+Enter the selected host account's sudo password at Ansible's masked prompt.
+For the native launcher, use `sh playbooks/validate-local.sh --ask-become-pass`
+with `SP_OPS_PREFLIGHT=1` and the same selection variables.
+Ansible keeps the password in memory for the run and sends it only
+to the guarded sudo session. Leave passwords out of inventory and command
+arguments.
+
+Preflight gathers facts as the SSH user. If that user is non-root, it
+checks `id -u` through Ansible's sudo plugin over a fresh, revalidated
+SSH connection. Both sudo modes ignore cached credentials. Connection
+failure, platform mismatch, missing or unsupported Python at
+`/usr/bin/python3`, or failed root verification returns a failure status.
+The shell probe still returns basic facts when Python is missing. Keep
+diagnostics private.
 
 ## Inspect the shipped examples
 
