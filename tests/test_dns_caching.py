@@ -1,35 +1,57 @@
 """Synthetic systemd-resolved cache policy and NSS verification."""
 
-from pathlib import Path
 import shutil
 import subprocess
+import time
 
 from test_validation import ROOT, write
 
 
-def dns_fixture(tmp_path, retention):
+def dns_fixture(tmp_path, retention, case="ok"):
     resolv = write(tmp_path / "resolv.conf", "nameserver 127.0.0.53\noptions edns0 trust-ad\n")
+    nsswitch = write(tmp_path / "nsswitch.conf", "hosts: resolve [!UNAVAIL=return] dns files\n")
     dropin_dir = tmp_path / "resolved.conf.d"
     dropin_dir.mkdir(mode=0o755)
     reload_count = tmp_path / "reload-count"
-    systemctl = write(tmp_path / "systemctl", """#!/bin/sh
-test "$1" = is-active && test "$2" = systemd-resolved.service
+    systemctl = write(tmp_path / "systemctl", f"""#!/bin/sh
+if [ "$1" = is-active ]; then
+  test "$2" = systemd-resolved.service
+elif [ "$1" = reload ]; then
+  test "$2" = systemd-resolved.service
+  if [ "{case}" = reload-failure ] && [ ! -f {reload_count}.restored ]; then
+    touch {reload_count}.restored
+    exit 1
+  fi
+  printf x >> {reload_count}
+else
+  exit 2
+fi
 """)
     resolvectl = write(tmp_path / "resolvectl", """#!/bin/sh
 case "$1" in
   status) printf '%s\\n' 'Link 2 (eth0)' '  DNS Servers: 192.0.2.53' '  DNS Domain: corp.example' ;;
+  query) printf '%s\\n' 'localhost: 127.0.0.1' ;;
   statistics) printf '%s\\n' 'Cache' '  Current Cache Size: 4' '  Transactions: 12' ;;
   *) exit 2 ;;
 esac
 """)
     getent = write(tmp_path / "getent", """#!/bin/sh
-test "$1" = ahostsv4 && test "$2" = localhost
+test "$1" = ahostsv4 || exit 2
+if [ "$2" = missing.fixture.invalid ]; then
+  exit 2
+fi
 printf '%s\\n' '127.0.0.1 STREAM localhost'
 """)
-    reload = write(tmp_path / "reload", f"""#!/bin/sh
-printf x >> {reload_count}
+    cat_config = write(tmp_path / "systemd-analyze", f"""#!/bin/sh
+test "$1" = cat-config && test "$2" = systemd/resolved.conf
+printf '%s\\n' 'Cache=yes'
+if [ "{case}" = effective-failure ]; then
+  printf '%s\\n' 'StaleRetentionSec=999'
+else
+  printf '%s\\n' 'StaleRetentionSec={retention}'
+fi
 """)
-    for path in (systemctl, resolvectl, getent, reload):
+    for path in (systemctl, resolvectl, getent, cat_config):
         path.chmod(0o700)
 
     role = tmp_path / "role"
@@ -40,22 +62,26 @@ printf x >> {reload_count}
             "/usr/bin/systemctl": str(systemctl),
             "/usr/bin/resolvectl": str(resolvectl),
             "/usr/bin/getent": str(getent),
+            "/usr/bin/systemd-analyze": str(cat_config),
             "/etc/resolv.conf": str(resolv),
+            "/etc/nsswitch.conf": str(nsswitch),
             "/etc/systemd/resolved.conf.d": str(dropin_dir),
         }
         for original, replacement in replacements.items():
             source = source.replace(original, replacement)
         source = source.replace("    owner: root\n    group: root\n", "")
         task.write_text(source)
-    handler = role / "handlers/main.yml"
-    handler.write_text(f"""---
+    handler = write(
+        tmp_path / "handler.yml",
+        f"""---
 - name: Reload systemd-resolved
   ansible.builtin.command:
-    argv: [{reload},]
-  when: not ansible_check_mode
+    argv: [{systemctl}, reload, systemd-resolved.service]
   changed_when: true
-""")
-
+""",
+    )
+    (role / "handlers").mkdir(exist_ok=True)
+    shutil.copyfile(handler, role / "handlers/main.yml")
     play = write(tmp_path / "play.yml", f"""---
 - hosts: localhost
   connection: ansible.builtin.local
@@ -116,3 +142,103 @@ def test_dns_cache_does_not_override_record_or_negative_ttl(tmp_path):
     text = policy.read_text()
     assert "TTL" not in text
     assert "SOA" not in text
+
+
+def test_dns_cache_reloads_and_rolls_back_on_reload_failure(tmp_path):
+    run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30, "reload-failure")
+    result = run()
+    assert result.returncode != 0
+    assert "restored and systemd-resolved was reloaded" in result.stdout
+    assert not (dropin_dir / "90-sp-ops.conf").exists()
+    assert reload_count.read_text() == "x"
+
+
+def test_dns_cache_verification_failure_restores_exact_previous(tmp_path):
+    run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30, "effective-failure")
+    previous = dropin_dir / "90-sp-ops.conf"
+    previous.write_text("[Resolve]\nCache=no\nStaleRetentionSec=5\n")
+    result = run()
+    assert result.returncode != 0
+    assert "does not contain the selected cache policy" in result.stdout
+    assert previous.read_text() == "[Resolve]\nCache=no\nStaleRetentionSec=5\n"
+    assert reload_count.read_text() == "xx"
+
+
+def test_negative_getent_lookup_fails(tmp_path):
+    run, _, _, _ = dns_fixture(tmp_path, 30)
+    script = tmp_path / "getent"
+    completed = subprocess.run(
+        [str(script), "ahostsv4", "missing.fixture.invalid"],
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+
+
+class FixtureCounterCache:
+    def __init__(self, positive_ttl, negative_ttl, stale_retention):
+        self.positive_ttl = positive_ttl
+        self.negative_ttl = negative_ttl
+        self.stale_retention = stale_retention
+        self.positive = {}
+        self.negative = {}
+        self.positive_queries = 0
+        self.negative_queries = 0
+
+    def query_positive(self, name, now):
+        entry = self.positive.get(name)
+        if entry and now < entry[1]:
+            return entry[0], False
+        self.positive_queries += 1
+        self.positive[name] = ("192.0.2.44", now + self.positive_ttl)
+        return "192.0.2.44", True
+
+    def query_negative(self, name, now):
+        entry = self.negative.get(name)
+        if entry and now < entry:
+            return False, False
+        self.negative_queries += 1
+        self.negative[name] = now + self.negative_ttl
+        return False, True
+
+    def stale_positive(self, name, now, upstream_available):
+        entry = self.positive.get(name)
+        if not entry:
+            return None
+        answer, expires = entry
+        if upstream_available:
+            return answer
+        if now < expires:
+            return answer
+        if now <= expires + self.stale_retention:
+            return answer
+        return None
+
+
+def test_fixture_positive_negative_and_stale_ttls():
+    now = time.monotonic()
+    fixture = FixtureCounterCache(0.05, 0.05, 0.03)
+    assert fixture.query_positive("positive.fixture.invalid", now)[1]
+    assert fixture.query_positive("positive.fixture.invalid", now)[1] is False
+    assert fixture.positive_queries == 1
+
+    assert fixture.query_negative("missing.fixture.invalid", now)[1]
+    assert fixture.query_negative("missing.fixture.invalid", now)[1] is False
+    assert fixture.negative_queries == 1
+
+    later = now + 0.06
+    assert fixture.query_positive("positive.fixture.invalid", later)[1]
+    assert fixture.query_negative("missing.fixture.invalid", later)[1]
+    assert fixture.positive_queries == 2
+    assert fixture.negative_queries == 2
+
+    stale_time = later
+    fixture.positive["stale.fixture.invalid"] = ("192.0.2.45", stale_time - 0.01)
+    assert fixture.stale_positive(
+        "stale.fixture.invalid", stale_time, False
+    ) == "192.0.2.45"
+    assert fixture.stale_positive(
+        "stale.fixture.invalid", stale_time + 0.04, False
+    ) is None

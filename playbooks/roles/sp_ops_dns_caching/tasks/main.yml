@@ -27,17 +27,25 @@
     src: /etc/resolv.conf
   register: sp_ops_dns_caching_resolv_before
 
-- name: Require the systemd-resolved application resolver path
+- name: Read the current NSS resolver configuration
+  ansible.builtin.slurp:
+    src: /etc/nsswitch.conf
+  register: sp_ops_dns_caching_nsswitch
+
+- name: Require a supported systemd-resolved application resolver path
   ansible.builtin.assert:
     that:
-      - "'127.0.0.53' in (sp_ops_dns_caching_resolv_before.content | b64decode)"
       - >-
-        (sp_ops_dns_caching_resolv_before.content | b64decode).splitlines()
-        | select('match', '^nameserver\\s+127[.]0[.]0[.]53(\\s|$)')
-        | list | length == 1
+        '127.0.0.53' in
+        (sp_ops_dns_caching_resolv_before.content | b64decode)
+        or
+        (sp_ops_dns_caching_nsswitch.content | b64decode).splitlines()
+        | select('match', '^hosts:')
+        | select('search', '(?:^|\\s)resolve(?:\\s|$)')
+        | list | length > 0
     fail_msg: >-
-      /etc/resolv.conf must point the application resolver at the
-      systemd-resolved stub 127.0.0.53.
+      The application resolver must use the 127.0.0.53 stub or
+      nss-resolve in /etc/nsswitch.conf.
 
 - name: Verify NSS resolves localhost through the host resolver
   ansible.builtin.command:
@@ -55,6 +63,17 @@
     group: root
     mode: "0755"
 
+- name: Inspect the exact previous managed drop-in
+  ansible.builtin.stat:
+    path: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+  register: sp_ops_dns_caching_previous_stat
+
+- name: Back up the exact previous managed drop-in
+  ansible.builtin.slurp:
+    src: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+  register: sp_ops_dns_caching_previous
+  when: sp_ops_dns_caching_previous_stat.stat.exists
+
 - name: Configure the existing systemd-resolved cache
   ansible.builtin.copy:
     dest: /etc/systemd/resolved.conf.d/90-sp-ops.conf
@@ -65,48 +84,112 @@
       [Resolve]
       Cache=yes
       StaleRetentionSec={{ sp_ops_dns_stale_retention_seconds }}
+  register: sp_ops_dns_caching_config
   notify: Reload systemd-resolved
 
-- name: Apply configuration reloads for changed cache policy
-  ansible.builtin.meta: flush_handlers
+- name: Apply and verify the cache policy transaction
+  when: not ansible_check_mode
+  block:
+    - name: Apply the changed resolved configuration
+      ansible.builtin.meta: flush_handlers
 
-- name: Read the application resolver configuration after configuration
-  ansible.builtin.slurp:
-    src: /etc/resolv.conf
-  register: sp_ops_dns_caching_resolv_after
-  check_mode: false
+    - name: Merge effective resolved configuration precedence
+      ansible.builtin.command:
+        argv: [/usr/bin/systemd-analyze, cat-config, systemd/resolved.conf]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_caching_effective
 
-- name: Require DNS upstream and per-link configuration to remain unchanged
-  ansible.builtin.assert:
-    that:
-      - >-
-        sp_ops_dns_caching_resolv_after.content ==
-        sp_ops_dns_caching_resolv_before.content
-    fail_msg: >-
-      The DNS caching role changed /etc/resolv.conf. Restore the original
-      upstream, per-link and split-DNS configuration separately.
+    - name: Require the effective cache and stale policy
+      ansible.builtin.assert:
+        that:
+          - >-
+            (
+              sp_ops_dns_caching_effective.stdout
+              | regex_findall('(?m)^Cache=(.+)$')
+              | last
+            ) == 'yes'
+          - >-
+            (
+              sp_ops_dns_caching_effective.stdout
+              | regex_findall('(?m)^StaleRetentionSec=(.+)$')
+              | last
+            ) == (sp_ops_dns_stale_retention_seconds | string)
+        fail_msg: >-
+          The merged resolved configuration does not contain the selected
+          cache policy at effective precedence.
 
-- name: Verify NSS after cache configuration
-  ansible.builtin.command:
-    argv: [/usr/bin/getent, ahostsv4, localhost]
-  check_mode: false
-  changed_when: false
-  register: sp_ops_dns_caching_nss_after
-  failed_when: sp_ops_dns_caching_nss_after.rc != 0
+    - name: Read effective resolver status after reload
+      ansible.builtin.command:
+        argv: [/usr/bin/resolvectl, status]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_caching_status_after
 
-- name: Read effective resolver status
-  ansible.builtin.command:
-    argv: [/usr/bin/resolvectl, status]
-  check_mode: false
-  changed_when: false
-  register: sp_ops_dns_caching_status_after
+    - name: Verify runtime NSS resolution after reload
+      ansible.builtin.command:
+        argv: [/usr/bin/getent, ahostsv4, localhost]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_caching_nss_after
+      failed_when: sp_ops_dns_caching_nss_after.rc != 0
 
-- name: Read resolver statistics
-  ansible.builtin.command:
-    argv: [/usr/bin/resolvectl, statistics]
-  check_mode: false
-  changed_when: false
-  register: sp_ops_dns_caching_statistics
+    - name: Verify runtime resolved query path
+      ansible.builtin.command:
+        argv: [/usr/bin/resolvectl, query, localhost]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_caching_runtime
+      failed_when: sp_ops_dns_caching_runtime.rc != 0
+
+    - name: Read resolver statistics
+      ansible.builtin.command:
+        argv: [/usr/bin/resolvectl, statistics]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_caching_statistics
+
+    - name: Read the application resolver configuration after reload
+      ansible.builtin.slurp:
+        src: /etc/resolv.conf
+      register: sp_ops_dns_caching_resolv_after
+      check_mode: false
+
+    - name: Require upstream and per-link resolver configuration unchanged
+      ansible.builtin.assert:
+        that:
+          - >-
+            sp_ops_dns_caching_resolv_after.content ==
+            sp_ops_dns_caching_resolv_before.content
+        fail_msg: >-
+          The DNS caching role changed /etc/resolv.conf. Preserve upstream,
+          DHCP, per-link and split-DNS configuration separately.
+  rescue:
+    - name: Restore the exact previous managed drop-in
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+        owner: "{{ sp_ops_dns_caching_previous_stat.stat.uid }}"
+        group: "{{ sp_ops_dns_caching_previous_stat.stat.gid }}"
+        mode: "{{ sp_ops_dns_caching_previous_stat.stat.mode }}"
+        content: "{{ sp_ops_dns_caching_previous.content | b64decode }}"
+      when: sp_ops_dns_caching_previous_stat.stat.exists
+
+    - name: Remove the managed drop-in after a failed first application
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+        state: absent
+      when: not sp_ops_dns_caching_previous_stat.stat.exists
+
+    - name: Reload systemd-resolved after rollback
+      ansible.builtin.command:
+        argv: [/usr/bin/systemctl, reload, systemd-resolved.service]
+      changed_when: true
+
+    - name: Fail after restoring the previous resolved configuration
+      ansible.builtin.fail:
+        msg: >-
+          DNS cache configuration or verification failed. The exact previous
+          managed drop-in was restored and systemd-resolved was reloaded.
 
 - name: Report effective DNS cache state
   ansible.builtin.debug:
@@ -115,4 +198,8 @@
       nss_verified: true
       stale_retention_seconds: "{{ sp_ops_dns_stale_retention_seconds }}"
       cache_policy_file: "/etc/systemd/resolved.conf.d/90-sp-ops.conf"
-      resolver_statistics: "{{ sp_ops_dns_caching_statistics.stdout_lines }}"
+      resolver_statistics: >-
+        {{
+          sp_ops_dns_caching_statistics.stdout_lines
+          | default([])
+        }}
