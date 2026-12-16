@@ -28,6 +28,25 @@
   check_mode: false
   register: sp_ops_time_sync_args
 
+- name: Inspect the direct child of the packaged Ubuntu Chrony wrapper
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/ps
+      - --ppid
+      - >-
+        {{ sp_ops_time_sync_service.stdout_lines
+           | select('match', '^MainPID=[1-9][0-9]*$')
+           | first | default('MainPID=0') | regex_replace('^MainPID=', '') }}
+      - -o
+      - args=
+  changed_when: false
+  check_mode: false
+  failed_when: sp_ops_time_sync_child.rc not in [0, 1]
+  register: sp_ops_time_sync_child
+  when: >-
+    sp_ops_time_sync_args.stdout ==
+    ('/bin/sh /usr/lib/systemd/scripts/chronyd-starter.sh' ~ ' -n -F 1')
+
 - name: Convert the daemon start time to epoch seconds
   ansible.builtin.command:
     argv:
@@ -56,6 +75,10 @@
       - >-
         sp_ops_time_sync_args.stdout is match(
         '^(/usr/sbin/)?chronyd( -n| -F [0-9]+| -u [a-z_][a-z0-9_-]*| -R| -r)*$')
+        or (sp_ops_time_sync_args.stdout ==
+        ('/bin/sh /usr/lib/systemd/scripts/chronyd-starter.sh' ~ ' -n -F 1')
+        and sp_ops_time_sync_child.stdout_lines | default([]) ==
+        ['/usr/sbin/chronyd -n -F 1'])
     fail_msg: >-
       Cannot prove the running Chrony daemon uses the unchanged default policy.
 

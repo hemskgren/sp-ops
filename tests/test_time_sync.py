@@ -1,6 +1,7 @@
 """Chrony staging and runtime evidence without changing the local service."""
 
 import os
+import shlex
 from pathlib import Path
 import subprocess
 
@@ -79,7 +80,10 @@ def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.ex
     for task in (ROOT / "playbooks/roles/sp_ops_time_sync/tasks").glob("*.yml"):
         source = task.read_text()
         for executable, target in replacements.items():
-            source = source.replace(executable, target)
+            if executable == "/usr/sbin/chronyd":
+                source = source.replace(f"argv: [{executable},", f"argv: [{target},")
+            else:
+                source = source.replace(executable, target)
         source = source.replace("path: /etc/chrony/sources.d", f"path: {source_dir}")
         source = source.replace("paths: /etc/chrony/sources.d", f"paths: {source_dir}")
         source = source.replace("src: /etc/chrony/sources.d", f"src: {source_dir}")
@@ -142,7 +146,7 @@ esac
 
 
 @pytest.mark.parametrize("case", [
-    "ok", "dhcp", "static", "step", "unknown", "unapproved", "rogue-file", "dns", "reload-failure",
+    "ok", "wrapper", "wrapper-unsafe", "wrapper-multiple", "dhcp", "static", "step", "unknown", "unapproved", "rogue-file", "dns", "reload-failure",
 ])
 def test_chrony_activation_isolated_and_retains_warmed_pool(tmp_path, case):
     source_dir = tmp_path / "sources"
@@ -150,21 +154,35 @@ def test_chrony_activation_isolated_and_retains_warmed_pool(tmp_path, case):
     seed = write(source_dir / "seed.sources", "pool ntp.example.invalid iburst\n")
     if case == "rogue-file":
         write(source_dir / "rogue.sources", "server other.example.invalid\n")
+    dhcp_sources = tmp_path / "chrony-dhcp"
+    dhcp_sources.mkdir()
+    dhcp_file = write(dhcp_sources / "example.sources", "server other.example.invalid iburst\n")
     active = source_dir / "90-sp-ops.sources"
     extra = {
-        "dhcp": "sourcedir /run/chrony-dhcp\n",
+        "dhcp": f"sourcedir {dhcp_sources}\n",
         "static": "server another.example.invalid\n",
         "step": "makestep 1 3\n",
     }.get(case, "")
     write(tmp_path / "chrony.conf", "sourcedir /etc/chrony/sources.d\n" + extra)
     reloads = tmp_path / "reloads"
+    daemon = "/usr/sbin/chronyd -n -F 1"
+    main = "/bin/sh /usr/lib/systemd/scripts/chronyd-starter.sh -n -F 1" if case.startswith("wrapper") else daemon
+    children = {
+        "wrapper-unsafe": [f"{daemon} -f /tmp/other.conf"],
+        "wrapper-multiple": [daemon, daemon],
+    }.get(case, [daemon])
     commands = {
         "/usr/bin/systemctl": """#!/bin/sh
 if [ "$1" = is-active ]; then exit 0; fi
 printf '%s\n' 'MainPID=123' 'ExecMainStartTimestamp=fixture'
 """,
         "/usr/bin/timedatectl": "#!/bin/sh\nprintf '%s\\n' 'Timezone=Etc/UTC' 'LocalRTC=no'\n",
-        "/usr/bin/ps": "#!/bin/sh\nprintf '%s\\n' '/usr/sbin/chronyd -n -F 1'\n",
+        "/usr/bin/ps": (
+            "#!/bin/sh\ncase \"$*\" in\n"
+            f"'-p 123 -o args=') printf '%s\\n' '{main}' ;;\n"
+            f"'--ppid 123 -o args=') printf '%s\\n' {shlex.join(children)} ;;\n"
+            "*) exit 2 ;;\nesac\n"
+        ),
         "/usr/bin/date": "#!/bin/sh\nprintf '%s\\n' 4102444800\n",
         "/usr/sbin/chronyd": "#!/bin/sh\nprintf '%s\\n' 'sourcedir /etc/chrony/sources.d'\n",
         "/usr/bin/getent": "#!/bin/sh\nexit " + ("2\n" if case == "dns" else "0\n"),
@@ -194,11 +212,11 @@ esac
     stage = run()
     assert stage.returncode == 0, stage.stdout + stage.stderr
     options = ["-e", "sp_ops_time_action=activate"]
-    if case in {"ok", "reload-failure"}:
+    if case in {"ok", "wrapper", "reload-failure"}:
         preview = run(*options, "--check")
         assert preview.returncode == 0 and not active.exists() and not reloads.exists(), preview.stdout + preview.stderr
     result = run(*options)
-    if case == "ok":
+    if case in {"ok", "wrapper"}:
         assert result.returncode == 0, result.stdout + result.stderr
         assert active.read_bytes() == (source_dir / "90-sp-ops.sources.pending").read_bytes()
         repeat = run(*options)
@@ -215,6 +233,8 @@ esac
         else:
             assert not reloads.exists()
             reason = {
+                "wrapper-unsafe": "Cannot prove the running Chrony daemon",
+                "wrapper-multiple": "Cannot prove the running Chrony daemon",
                 "dhcp": "Chrony isolation requires one static source directory",
                 "static": "Chrony isolation requires one static source directory",
                 "step": "Chrony isolation requires one static source directory",
@@ -225,3 +245,4 @@ esac
             }[case]
             assert reason in result.stdout, result.stdout
     assert seed.read_text() == "pool ntp.example.invalid iburst\n"
+    assert dhcp_file.read_text() == "server other.example.invalid iburst\n"
