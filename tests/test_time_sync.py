@@ -16,7 +16,8 @@ from playbooks.action_plugins import sp_ops_validate as validation
 ])
 def test_time_policy_rejects_missing_or_unsafe_sources(servers):
     values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
-              "sp_ops_installation": "example-a", "sp_ops_capabilities": {"time_sync": True}}
+              "sp_ops_installation": "example-a", "sp_ops_capabilities": {"time_sync": True},
+              "sp_ops_ntp_policy": "explicit"}
     if servers is not None:
         values["sp_ops_ntp_servers"] = servers
     with pytest.raises(validation.InvalidConfiguration):
@@ -69,7 +70,7 @@ def test_time_role_stages_only_and_reports_live_evidence(tmp_path, peer, reach, 
     assert list(source_dir.glob("*.sources")) == [existing]
 
 
-def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.example.invalid",)):
+def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.example.invalid",), policy="explicit"):
     replacements = {}
     for executable, script in commands.items():
         path = write(tmp_path / Path(executable).name, script)
@@ -97,6 +98,8 @@ def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.ex
   vars:
     sp_ops_ntp_servers: {list(servers)}
     sp_ops_ntp_pools: {list(pools)}
+    sp_ops_ntp_policy: {policy}
+    sp_ops_time_action: {"stage" if policy == "explicit" else "verify"}
   tasks:
     - ansible.builtin.import_tasks: main.yml
 """)
@@ -110,6 +113,32 @@ def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.ex
         )
 
     return run
+
+
+@pytest.mark.parametrize("policy", ["preserve", "provider"])
+def test_retained_policy_never_stages_or_excludes_dhcp(tmp_path, policy):
+    source_dir = tmp_path / "sources"
+    source_dir.mkdir(mode=0o700)
+    dhcp = write(source_dir / "dhcp.sources", "server provider.example.invalid\n")
+    commands = {
+        "/usr/bin/systemctl": "#!/bin/sh\ntest \"$*\" = 'is-active chrony.service'\n",
+        "/usr/sbin/chronyd": "#!/bin/sh\nexit 9\n",
+        "/usr/bin/timedatectl": "#!/bin/sh\nprintf '%s\\n' 'Timezone=Etc/UTC' 'LocalRTC=no'\n",
+        "/usr/bin/chronyc": """#!/bin/sh
+case "$3" in
+tracking) printf '%s\n' 'ABCD,192.0.2.21,3,1,0,0,0,0,0,0,0,0,64,Normal' ;;
+sources) printf '%s\n' '^,*,provider.example.invalid,2,6,377,20,0,0,0' ;;
+*) exit 1 ;;
+esac
+""",
+    }
+    run = chrony_fixture(tmp_path, source_dir, commands, policy=policy, servers=[])
+    result = run()
+    assert result.returncode == 0 and "changed=0" in result.stdout, result.stdout + result.stderr
+    assert '"synchronized": true' in result.stdout
+    assert list(source_dir.iterdir()) == [dhcp]
+    rejected = run("-e", "sp_ops_time_action=activate")
+    assert rejected.returncode == 2 and list(source_dir.iterdir()) == [dhcp]
 
 
 @pytest.mark.parametrize("case", [

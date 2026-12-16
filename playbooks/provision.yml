@@ -26,8 +26,10 @@
           {{ sp_ops_plan.selection.ntp_servers | default([]) }}
         sp_ops_ntp_pools: >-
           {{ sp_ops_plan.selection.ntp_pools | default([]) }}
+        sp_ops_ntp_policy: >-
+          {{ sp_ops_plan.selection.ntp_policy | default('preserve') }}
         sp_ops_time_action: >-
-          {{ sp_ops_plan.selection.time_action | default('stage') }}
+          {{ sp_ops_plan.selection.time_action | default('verify') }}
       changed_when: false
 
 - name: Provision the selected capability

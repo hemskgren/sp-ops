@@ -36,7 +36,8 @@ CAPABILITIES = {
 }
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
-    "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_servers", "sp_ops_ntp_pools",
+    "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_policy",
+    "sp_ops_ntp_servers", "sp_ops_ntp_pools",
 }
 CONNECTION_KEYS = {"ansible_host", "ansible_connection", "ansible_port", "ansible_user"}
 ENV_KEYS = {"SP_OPS_LOCAL", "SP_OPS_DEFAULT_ENV", "SP_OPS_DEFAULT_INSTALLATION"}
@@ -249,7 +250,12 @@ def validate_policy(values, environment, installation, requested):
     for name in selected:
         require(enabled.get(name, False), f"Capability {name} is disabled in this installation.")
         require(CAPABILITIES[name], f"Capability {name} is unavailable in this version of SP-OPS.")
-    if {"sp_ops_ntp_servers", "sp_ops_ntp_pools"} & values.keys() or "time_sync" in selected:
+    ntp_policy = values.get("sp_ops_ntp_policy", "preserve")
+    require(ntp_policy in ("preserve", "provider", "explicit"),
+            "sp_ops_ntp_policy must be preserve, provider or explicit.")
+    if {"sp_ops_ntp_servers", "sp_ops_ntp_pools"} & values.keys() or (
+        ntp_policy == "explicit" and "time_sync" in selected
+    ):
         servers = values.get("sp_ops_ntp_servers", [])
         pools = values.get("sp_ops_ntp_pools", [])
         require(isinstance(servers, list) and isinstance(pools, list), "Use YAML lists for NTP servers and pools.")
@@ -770,6 +776,11 @@ class ActionModule(ActionBase):
                     if provision:
                         capability = requested.strip()
                         require(capability in {"base", "time_sync"}, "Select one capability: base or time_sync.")
+                        if capability == "time_sync":
+                            ntp_policy = hosts[target].get("sp_ops_ntp_policy", "preserve")
+                            time_action = time_action or ("stage" if ntp_policy == "explicit" else "verify")
+                            require(time_action == "verify" or ntp_policy == "explicit",
+                                    "Only explicit NTP policy supports stage or activate. Use TIME_ACTION=verify.")
                     baseline = snapshot / "baseline"
                     baseline.write_bytes(SSH_BASELINE.read_bytes())
                     trust = validate_ssh_trust(install, snapshot, destinations, effective, baseline)
@@ -799,24 +810,22 @@ class ActionModule(ActionBase):
             if trust is not None:
                 result["selection"]["ssh_trust"] = trust
             if provision:
-                intent = {
-                    "base": "Install the acl package if it is missing, using existing APT metadata.",
-                    "time_sync": {
-                        "": "Stage approved Chrony sources without reloading.",
-                        "stage": "Stage approved Chrony sources without reloading.",
-                        "activate": "Activate staged Chrony sources only on an isolated, synchronized daemon.",
-                        "verify": "Verify source isolation, approved synchronization and measured offset.",
-                    }.get(time_action),
-                }
                 result["selection"].update(
                     capabilities=[capability], mode="check" if self._task.check_mode else "apply",
-                    intended_change=intent[capability],
+                    intended_change="Install the acl package if it is missing, using existing APT metadata.",
                 )
                 if capability == "time_sync":
+                    intent = {
+                        "stage": "Stage approved Chrony sources without reloading.",
+                        "activate": "Activate staged sources on an isolated, synchronized Chrony daemon.",
+                        "verify": "Verify effective synchronization and measured offset.",
+                    }
                     result["selection"].update(
+                        intended_change=intent[time_action],
+                        ntp_policy=ntp_policy,
                         ntp_servers=hosts[target].get("sp_ops_ntp_servers", []),
                         ntp_pools=hosts[target].get("sp_ops_ntp_pools", []),
-                        time_action=time_action or "stage",
+                        time_action=time_action,
                     )
             if report is not None:
                 result["selection"]["preflight"] = report

@@ -1,4 +1,11 @@
 ---
+- name: Guard source-policy operations on the role path
+  ansible.builtin.assert:
+    that:
+      - sp_ops_ntp_policy in ['preserve', 'provider', 'explicit']
+      - sp_ops_time_action in ['stage', 'activate', 'verify']
+      - sp_ops_ntp_policy == 'explicit' or sp_ops_time_action == 'verify'
+
 - name: Check that the existing chrony service is active
   ansible.builtin.command:
     argv: [/usr/bin/systemctl, is-active, chrony.service]
@@ -11,6 +18,7 @@
   check_mode: false
   changed_when: false
   register: sp_ops_time_sync_config
+  when: sp_ops_ntp_policy == 'explicit'
 
 - name: Read timezone and RTC convention without changing either
   ansible.builtin.command:
@@ -38,6 +46,7 @@
         | select('match', '^sourcedir +/etc/chrony/sources[.]d( |$)')
         | list | length > 0
     fail_msg: The existing Chrony configuration must use /etc/chrony/sources.d.
+  when: sp_ops_ntp_policy == 'explicit'
 
 - name: Inspect effective synchronization
   ansible.builtin.include_tasks: observe.yml
@@ -45,13 +54,21 @@
 - name: Report selected source and clock offset
   ansible.builtin.debug:
     msg:
+      source_policy: "{{ sp_ops_ntp_policy }}"
+      synchronized: "{{ sp_ops_time_sync_synchronized }}"
       synchronized_to_approved_source: "{{ sp_ops_time_sync_approved }}"
       selected_source: "{{ sp_ops_time_sync_source }}"
       system_clock_offset_seconds: "{{ sp_ops_time_sync_measured_offset }}"
 
+- name: Verify synchronization under a retained policy
+  ansible.builtin.assert:
+    that: sp_ops_time_sync_synchronized
+    fail_msg: Chrony is not tracking a recently reachable network source.
+  when: sp_ops_ntp_policy in ['preserve', 'provider']
+
 - name: Stage sources without activating them
   ansible.builtin.include_tasks: stage.yml
-  when: (sp_ops_time_action | default('stage')) == 'stage'
+  when: sp_ops_time_action == 'stage'
 
 - name: Build the selected source directives
   ansible.builtin.set_fact:
@@ -61,12 +78,16 @@
         + (sp_ops_ntp_pools | map('regex_replace', '^', 'pool ')
            | map('regex_replace', '$', ' iburst') | list)
       }}
-  when: (sp_ops_time_action | default('stage')) in ['activate', 'verify']
+  when:
+    - sp_ops_ntp_policy == 'explicit'
+    - sp_ops_time_action in ['activate', 'verify']
 
 - name: Verify the isolated Chrony source policy
   ansible.builtin.include_tasks: isolation.yml
-  when: (sp_ops_time_action | default('stage')) in ['activate', 'verify']
+  when:
+    - sp_ops_ntp_policy == 'explicit'
+    - sp_ops_time_action in ['activate', 'verify']
 
 - name: Activate staged sources on the existing daemon
   ansible.builtin.include_tasks: activate.yml
-  when: (sp_ops_time_action | default('stage')) == 'activate'
+  when: sp_ops_time_action == 'activate'
