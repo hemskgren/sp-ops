@@ -5,7 +5,7 @@ independent installations over SSH. It uses Ansible Core, a thin Make interface
 and a project-local Python environment managed by uv.
 
 **Current scope — local configuration and SSH trust validation, read-only
-host preflight, and opt-in base package provisioning.** Ubuntu 26.04.1 LTS
+host preflight, and opt-in base and time provisioning.** Ubuntu 26.04.1 LTS
 amd64 is the initial managed platform. Live base provisioning qualification
 remains pending.
 
@@ -33,6 +33,8 @@ Run [host preflight](docs/getting-started.md#inspect-a-prepared-host) only
 after approving an inspection of the selected host.
 Review [base provisioning](docs/base-provisioning.md) before approving any
 package change.
+Review the [Chrony source staging workflow](docs/time-synchronization.md)
+before approving a time policy change.
 
 ## Guide
 

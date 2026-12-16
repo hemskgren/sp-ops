@@ -20,9 +20,13 @@
         groups: sp_ops_provision_target
         ansible_become: >-
           {{ 'sudo_transport' in sp_ops_plan.selection.preflight.ssh }}
+        sp_ops_selected_capability: >-
+          {{ sp_ops_plan.selection.capabilities[0] }}
+        sp_ops_ntp_servers: >-
+          {{ sp_ops_plan.selection.ntp_servers | default([]) }}
       changed_when: false
 
-- name: Provision the selected base package
+- name: Provision the selected capability
   hosts: sp_ops_provision_target
   connection: sp_ops_guarded_ssh
   gather_facts: false
@@ -34,5 +38,13 @@
   vars:
     ansible_become_exe: /usr/bin/sudo
     ansible_python_interpreter: /usr/bin/python3
-  roles:
-    - sp_ops_base
+  tasks:
+    - name: Run the selected base role
+      ansible.builtin.include_role:
+        name: sp_ops_base
+      when: sp_ops_selected_capability == 'base'
+
+    - name: Run the selected time synchronization role
+      ansible.builtin.include_role:
+        name: sp_ops_time_sync
+      when: sp_ops_selected_capability == 'time_sync'

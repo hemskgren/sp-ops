@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Added opt-in Chrony source staging and verification of the currently
+  selected time source.
 
 - Added opt-in base provisioning for the Ubuntu ACL tools, including a
   preview and guarded, idempotent application on a single selected host.
