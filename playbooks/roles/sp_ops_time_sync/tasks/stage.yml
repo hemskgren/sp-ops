@@ -1,0 +1,58 @@
+---
+- name: Inspect the managed pending source file
+  ansible.builtin.stat:
+    path: /etc/chrony/sources.d/90-sp-ops.sources.pending
+    follow: false
+  register: sp_ops_time_sync_pending
+
+- name: Inspect the chrony source directory
+  ansible.builtin.stat:
+    path: /etc/chrony/sources.d
+    follow: false
+  register: sp_ops_time_sync_directory
+
+- name: Refuse unsafe pending source files
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_directory.stat.isdir | default(false)
+      - sp_ops_time_sync_directory.stat.uid == 0
+      - not sp_ops_time_sync_directory.stat.wgrp
+      - not sp_ops_time_sync_directory.stat.woth
+      - >-
+        not sp_ops_time_sync_pending.stat.exists
+        or (sp_ops_time_sync_pending.stat.isreg
+        and sp_ops_time_sync_pending.stat.uid == 0
+        and sp_ops_time_sync_pending.stat.nlink == 1
+        and not sp_ops_time_sync_pending.stat.wgrp
+        and not sp_ops_time_sync_pending.stat.woth)
+
+- name: Read the existing pending source file
+  ansible.builtin.slurp:
+    src: /etc/chrony/sources.d/90-sp-ops.sources.pending
+  register: sp_ops_time_sync_previous
+  when: sp_ops_time_sync_pending.stat.exists
+
+- name: Require only the managed block in an existing pending file
+  ansible.builtin.assert:
+    that:
+      - >-
+        sp_ops_time_sync_previous.content | b64decode is match(
+        '\A# BEGIN ANSIBLE MANAGED BLOCK\n(?:(?:server|pool) [^\n]+\n)+'
+        ~ '# END ANSIBLE MANAGED BLOCK\n\Z')
+    fail_msg: Pending file contains unmanaged content. Review it before retry.
+  when: sp_ops_time_sync_pending.stat.exists
+
+- name: Stage the declared chrony sources for separate activation
+  ansible.builtin.blockinfile:
+    path: /etc/chrony/sources.d/90-sp-ops.sources.pending
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+    block: |
+      {% for server in sp_ops_ntp_servers %}
+      server {{ server }}
+      {% endfor %}
+      {% for pool in sp_ops_ntp_pools | default([]) %}
+      pool {{ pool }} iburst
+      {% endfor %}

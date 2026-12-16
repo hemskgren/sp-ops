@@ -1,0 +1,44 @@
+---
+- name: Read chrony clock tracking
+  ansible.builtin.command:
+    argv: [/usr/bin/chronyc, -n, -c, tracking]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_tracking
+
+- name: Read currently selected sources using their configured names
+  ansible.builtin.command:
+    argv: [/usr/bin/chronyc, -N, -c, sources]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_sources
+
+- name: Evaluate effective synchronization
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_approved: >-
+      {{ sp_ops_time_sync_track | length == 14
+         and sp_ops_time_sync_track[-1] == 'Normal'
+         and sp_ops_time_sync_track[0] != '7F7F0101'
+         and 1 <= sp_ops_time_sync_track[2] | int <= 15
+         and sp_ops_time_sync_offset is match('^[+-]?[0-9]+([.][0-9]+)?$')
+         and sp_ops_time_sync_selected | length == 1
+         and sp_ops_time_sync_peer | length == 10
+         and sp_ops_time_sync_peer[2] | lower | regex_replace('[.]$', '')
+             in (sp_ops_ntp_servers + (sp_ops_ntp_pools | default([])))
+             | map('lower')
+             | map('regex_replace', '[.]$', '') | list
+         and sp_ops_time_sync_peer[5] is match('^[0-7]*[1-7][0-7]*$')
+         and sp_ops_time_sync_peer[6] is match('^[0-9]+$')
+         and 0 <= sp_ops_time_sync_peer[6] | int
+             <= 2 * (2 ** (sp_ops_time_sync_peer[4] | int)) }}
+    sp_ops_time_sync_source: "{{ sp_ops_time_sync_peer[2] | default('none') }}"
+    sp_ops_time_sync_measured_offset: "{{ sp_ops_time_sync_offset }}"
+  vars:
+    sp_ops_time_sync_track: "{{ sp_ops_time_sync_tracking.stdout.split(',') }}"
+    sp_ops_time_sync_offset: >-
+      {{ sp_ops_time_sync_track[4] | default('unknown') }}
+    sp_ops_time_sync_selected: >-
+      {{ sp_ops_time_sync_sources.stdout_lines
+         | select('match', '^[^,]+,[*],') | list }}
+    sp_ops_time_sync_peer: >-
+      {{ (sp_ops_time_sync_selected | first | default('')).split(',') }}

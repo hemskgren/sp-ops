@@ -34,5 +34,6 @@ env -i "PATH=$PATH" LC_ALL=C.UTF-8 "PYTHONPATH=$checkout" \
     "SP_OPS_VALIDATE_SSH=${SP_OPS_VALIDATE_SSH-}" \
     "SP_OPS_PREFLIGHT=${SP_OPS_PREFLIGHT-}" "SSH_AUTH_SOCK=${SSH_AUTH_SOCK-}" \
     "SP_OPS_RUN_DIR=$scratch" "SP_OPS_OPERATION=$operation" \
+    "SP_OPS_TIME_ACTION=${SP_OPS_TIME_ACTION-}" \
     "ANSIBLE_CONFIG=$checkout/playbooks/validation.cfg" "ANSIBLE_HOME=$scratch/ansible" \
     "$checkout/.venv/bin/ansible-playbook" -i localhost, "$checkout/playbooks/$operation.yml" "$@"

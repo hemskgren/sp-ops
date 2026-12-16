@@ -1,6 +1,6 @@
 .PHONY: help setup test lint validate validate-ssh preflight preflight-interactive provision
 
-unexport ENV INSTALLATION TARGET CAPABILITIES CHECK ASK_BECOME_PASS
+unexport ENV INSTALLATION TARGET CAPABILITIES CHECK ASK_BECOME_PASS TIME_ACTION
 
 help:
 	@echo "setup  Sync the local Python environment from uv.lock"
@@ -36,6 +36,7 @@ validate validate-ssh preflight preflight-interactive:
 
 provision: export SP_OPS_CHECK := $(value CHECK)
 provision: export SP_OPS_ASK_BECOME_PASS := $(value ASK_BECOME_PASS)
+provision: export SP_OPS_TIME_ACTION := $(value TIME_ACTION)
 provision:
 	case "$$SP_OPS_CHECK:$$SP_OPS_ASK_BECOME_PASS" in \
 	    [01]:[01]|[01]:|:[01]|:) ;; \

@@ -1,0 +1,157 @@
+---
+- name: Inspect the persistent Chrony configuration file
+  ansible.builtin.stat:
+    path: /etc/chrony/chrony.conf
+    follow: false
+  register: sp_ops_time_sync_file
+
+- name: Read the running daemon start time and PID
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, show, -p, MainPID, -p, ExecMainStartTimestamp,
+           chrony.service]
+  changed_when: false
+  check_mode: false
+  register: sp_ops_time_sync_service
+
+- name: Read the running daemon arguments
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/ps
+      - -p
+      - >-
+        {{ sp_ops_time_sync_service.stdout_lines
+           | select('match', '^MainPID=[1-9][0-9]*$')
+           | first | default('MainPID=0') | regex_replace('^MainPID=', '') }}
+      - -o
+      - args=
+  changed_when: false
+  check_mode: false
+  register: sp_ops_time_sync_args
+
+- name: Convert the daemon start time to epoch seconds
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/date
+      - -d
+      - >-
+        {{ sp_ops_time_sync_service.stdout_lines
+           | select('match', '^ExecMainStartTimestamp=')
+           | first | default('ExecMainStartTimestamp=')
+           | regex_replace('^ExecMainStartTimestamp=', '') }}
+      - +%s
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_started
+
+- name: Require the running daemon to use the unchanged default configuration
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_file.stat.isreg | default(false)
+      - sp_ops_time_sync_file.stat.uid == 0
+      - not sp_ops_time_sync_file.stat.wgrp
+      - not sp_ops_time_sync_file.stat.woth
+      - >-
+        sp_ops_time_sync_file.stat.ctime
+        < (sp_ops_time_sync_started.stdout | int)
+      - >-
+        sp_ops_time_sync_args.stdout is match(
+        '^(/usr/sbin/)?chronyd( -n| -F [0-9]+| -u [a-z_][a-z0-9_-]*| -R| -r)*$')
+    fail_msg: >-
+      Cannot prove the running Chrony daemon uses the unchanged default policy.
+
+- name: Read the main configuration to detect alternate inputs
+  ansible.builtin.slurp:
+    src: /etc/chrony/chrony.conf
+  register: sp_ops_time_sync_main
+
+- name: Refuse alternate source inputs or clock-step directives
+  ansible.builtin.assert:
+    that:
+      - >-
+        sp_ops_time_sync_directives | select('match', '(?i)^sourcedir\\s')
+        | list == ['sourcedir /etc/chrony/sources.d']
+      - >-
+        sp_ops_time_sync_directives | select('match',
+        '(?i)^(include|confdir|server|pool|peer|refclock|local|manual|makestep|initstepslew)\\b')
+        | list | length == 0
+    fail_msg: >
+      Chrony isolation requires one static source directory and no included,
+      static, DHCP, local or automatic-step directives. Review migration first.
+  vars:
+    sp_ops_time_sync_directives: >-
+      {{ (sp_ops_time_sync_main.content | b64decode).splitlines()
+         | map('trim') | list }}
+
+- name: Inspect the isolated source directory
+  ansible.builtin.stat:
+    path: /etc/chrony/sources.d
+    follow: false
+  register: sp_ops_time_sync_directory
+
+- name: Require a root-owned source directory
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_directory.stat.isdir | default(false)
+      - sp_ops_time_sync_directory.stat.uid == 0
+      - not sp_ops_time_sync_directory.stat.wgrp
+      - not sp_ops_time_sync_directory.stat.woth
+
+- name: Enumerate all active source files
+  ansible.builtin.find:
+    paths: /etc/chrony/sources.d
+    patterns: '*.sources'
+    file_type: any
+    hidden: true
+  register: sp_ops_time_sync_files
+
+- name: Require a complete source file inventory
+  ansible.builtin.assert:
+    that: sp_ops_time_sync_files.skipped_paths | default({}) | length == 0
+
+- name: Reject writable or redirected active source files
+  ansible.builtin.assert:
+    that:
+      - item.isreg
+      - item.uid == 0
+      - item.nlink == 1
+      - item.mode[-2:] is match('^[0145]{2}$')
+  loop: "{{ sp_ops_time_sync_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Read every active source declaration
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ sp_ops_time_sync_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: sp_ops_time_sync_declarations
+
+- name: Require only explicitly approved server and pool directives
+  ansible.builtin.assert:
+    that:
+      - >-
+        ((item.content | b64decode).splitlines() | map('trim')
+        | reject('match', '^(#|$)') | list
+        | difference(sp_ops_time_sync_approved_lines)) | length == 0
+  loop: "{{ sp_ops_time_sync_declarations.results }}"
+  loop_control:
+    label: "{{ item.source }}"
+
+- name: Check that the isolated daemon is synchronized without unknown peers
+  ansible.builtin.include_tasks: healthy.yml
+
+- name: Require the published file for verification
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_verify_policy | length == 1
+      - >-
+        (sp_ops_time_sync_verify_policy[0].content | b64decode).splitlines()
+        == ['# BEGIN ANSIBLE MANAGED BLOCK'] + sp_ops_time_sync_approved_lines
+        + ['# END ANSIBLE MANAGED BLOCK']
+  vars:
+    sp_ops_time_sync_verify_policy: >-
+      {{ sp_ops_time_sync_declarations.results
+         | selectattr('source', 'equalto',
+           '/etc/chrony/sources.d/90-sp-ops.sources') | list }}
+  when: sp_ops_time_action == 'verify'
