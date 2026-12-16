@@ -40,6 +40,13 @@ ambient SSH config, proxies, reused sessions and forwarding. Future write
 paths must enforce the same guard on their actual transport. Bastions
 require separate qualification.
 
+Preflight's sudo check revalidates the destination before a fresh SSH
+connection and uses the same trust snapshot and policy. Facts are collected
+without escalation. Ansible prompts for a sudo password only when the
+operator selects interactive preflight. The password stays in memory and
+is passed through Ansible's sudo plugin. The check runs only `id -u` as root
+and ignores sudo timestamps.
+
 ## Trust and access
 
 The prepared server already has working administrative SSH access. Before any

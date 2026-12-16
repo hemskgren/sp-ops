@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 import yaml
-from ansible.errors import AnsibleConnectionFailure
+from ansible import context
+from ansible.errors import AnsibleConnectionFailure, AnsibleError
 from ansible.playbook.play_context import PlayContext
 from ansible.plugins.action import ActionBase
+from ansible.plugins.loader import become_loader
 
 CHECKOUT = Path(__file__).resolve().parents[2]
 SSH_BASELINE = CHECKOUT / "playbooks/ssh-baseline-v1.conf"
@@ -585,8 +587,6 @@ def probe_findings(output):
     python = re.fullmatch(r"3\.(\d{1,2})\.\d+", findings.get("python", ""))
     if not python or not 9 <= int(python[1]) <= 15:
         errors.append("Ansible Core 2.22 requires target Python 3.9 through 3.15. Prepare /usr/bin/python3 separately.")
-    if findings.get("administration") != "root":
-        errors.append("Non-interactive administration was not verified. Check approved sudo access separately.")
     warnings = []
     if findings.get("clock_synchronized") != "yes":
         warnings.append("Clock synchronization was not confirmed.")
@@ -602,21 +602,14 @@ def probe_findings(output):
     return findings, errors, warnings
 
 
-def run_preflight(loader, snapshot, host, route, destination, pins):
-    addresses = destination["addresses"]
-    require(len(addresses) == 1, "Preflight needs one inspected address. Select a literal address or narrow AddressFamily.")
-    address, = addresses
-    try:
-        version = subprocess.run(["/usr/bin/ssh", "-V"], capture_output=True, text=True, timeout=5, check=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise InvalidConfiguration("Cannot inspect the local OpenSSH client.") from exc
-    client_version = re.search(r"OpenSSH_[\w.]+", version.stderr + version.stdout)
-    require(client_version, "Cannot identify the local OpenSSH client version.")
-
+def guarded_ssh_command(loader, snapshot, host, route, destination, command, *, become_password=None):
+    address, = destination["addresses"]
     # Explicit SSH options precede the connection plugin's defaults. The
     # plugin receives only vetted options and never reads the original inventory.
     args = client_arguments(route, address, snapshot / "known_hosts", snapshot / "baseline")
-    connection = loader.get("ansible.builtin.ssh", PlayContext())
+    play_context = PlayContext()
+    play_context.no_log = become_password is not None
+    connection = loader.get("ansible.builtin.ssh", play_context)
     require(connection is not None, "Ansible's built-in SSH connection plugin is unavailable. Run make setup.")
     connection.set_options(direct={
         "host": address, "ssh_executable": "/usr/bin/ssh",
@@ -628,14 +621,22 @@ def run_preflight(loader, snapshot, host, route, destination, pins):
         "ssh_common_args": "", "ssh_extra_args": "", "host_key_checking": True,
         "password_mechanism": "disable", "reconnection_retries": 0, "timeout": 10, "use_tty": False,
     })
-    script = (CHECKOUT / "playbooks/preflight-probe.sh").read_text(encoding="utf-8")
-    require(resolve_destinations([host], {host: route}) == [destination],
-            "The destination changed after inspection. Verify DNS and local routes before retrying.")
     try:
-        status, output, error = connection.exec_command(
-            "/usr/bin/timeout 35 /bin/sh -c " + shlex.quote(script), sudoable=False,
-        )
+        if become_password is not None:
+            sudo = become_loader.get("ansible.builtin.sudo")
+            require(sudo is not None, "Ansible's built-in sudo plugin is unavailable. Run make setup.")
+            sudo.set_options(direct={
+                "become_exe": "/usr/bin/sudo", "become_user": "root",
+                "become_flags": "-H -S -n -k", "become_pass": become_password,
+            })
+            connection.set_become_plugin(sudo)
+            command = sudo.build_become_command(command, connection._shell)
+        require(resolve_destinations([host], {host: route}) == [destination],
+                "The destination changed after inspection. Verify DNS and local routes before retrying.")
+        return connection.exec_command(command, sudoable=become_password is not None)
     except AnsibleConnectionFailure as exc:
+        if become_password is not None:
+            raise InvalidConfiguration("The guarded SSH connection for the sudo check failed. Check trust and reachability.") from None
         trace = str(exc)
         if "Host key verification failed" in trace or "HOST IDENTIFICATION HAS CHANGED" in trace:
             message = "SSH host key verification failed. Confirm the presented identity independently before changing any pin."
@@ -648,9 +649,39 @@ def run_preflight(loader, snapshot, host, route, destination, pins):
         raise InvalidConfiguration(message) from exc
     finally:
         connection.close()
+
+
+def run_preflight(loader, snapshot, host, route, destination, pins, *, become_password=""):
+    require(len(destination["addresses"]) == 1,
+            "Preflight needs one inspected address. Select a literal address or narrow AddressFamily.")
+    try:
+        version = subprocess.run(["/usr/bin/ssh", "-V"], capture_output=True, text=True, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InvalidConfiguration("Cannot inspect the local OpenSSH client.") from exc
+    client_version = re.search(r"OpenSSH_[\w.]+", version.stderr + version.stdout)
+    require(client_version, "Cannot identify the local OpenSSH client version.")
+    script = (CHECKOUT / "playbooks/preflight-probe.sh").read_text(encoding="utf-8")
+    status, output, error = guarded_ssh_command(
+        loader, snapshot, host, route, destination, "/usr/bin/timeout 35 /bin/sh -c " + shlex.quote(script),
+    )
     require(status == 0, "SSH connected but the read-only inspection failed or timed out. Check the remote shell and system tools.")
     evidence = ssh_evidence(error.decode(errors="replace"), pins)
     findings, errors, warnings = probe_findings(output.decode(errors="replace"))
+    if findings.get("administration") != "root":
+        try:
+            status, output, error = guarded_ssh_command(
+                loader, snapshot, host, route, destination, "/usr/bin/id -u", become_password=become_password,
+            )
+        except AnsibleError:
+            status = 1
+        if status == 0 and output.strip() == b"0":
+            sudo_evidence = ssh_evidence(error.decode(errors="replace"), [evidence["peer_fingerprint"]])
+            findings["administration"] = "root"
+            evidence["sudo_transport"] = sudo_evidence
+        elif become_password:
+            errors.append("Sudo did not verify root access. Check the password and the account's sudo permissions.")
+        else:
+            errors.append("Passwordless sudo did not verify root access. If sudo requires a password, use make preflight-interactive.")
     return {"controller_openssh": client_version[0], "ssh": evidence, "host": findings,
             "warnings": warnings, "prerequisite_errors": errors}
 
@@ -696,8 +727,14 @@ class ActionModule(ActionBase):
                     baseline = snapshot / "baseline"
                     baseline.write_bytes(SSH_BASELINE.read_bytes())
                     trust = validate_ssh_trust(install, snapshot, destinations, effective, baseline)
+                    # The CLI owns the prompt. Never source a password from
+                    # the external inventory, an environment variable or a file.
+                    become_password = ""
+                    if context.CLIARGS.get("become_ask_pass"):
+                        become_password = self._play_context.become_pass or ""
                     report = run_preflight(self._shared_loader_obj.connection_loader, snapshot, target,
-                                           effective[target], destinations[0], trust["pins"][0]["fingerprints"])
+                                           effective[target], destinations[0], trust["pins"][0]["fingerprints"],
+                                           become_password=become_password)
                 elif ssh_mode == "1":
                     trust = validate_ssh_trust(install, snapshot, destinations, effective)
             result.update(changed=False, selection={

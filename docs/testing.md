@@ -10,6 +10,7 @@
 | `lint` | Commands below | Example inventories, collection manifest and validation play |
 | `validate-ssh` | `SP_OPS_VALIDATE_SSH=1 sh playbooks/validate-local.sh` with the native selection variables | Local SSH pin and client policy validation |
 | `preflight` | `SP_OPS_PREFLIGHT=1 sh playbooks/validate-local.sh` with the native selection variables | Read-only inspection of one approved host |
+| `preflight-interactive` | Append `--ask-become-pass` to the native preflight command in a terminal | Read-only inspection with an Ansible sudo password prompt |
 
 Run the two lint commands from the checkout with the project tools on PATH.
 
@@ -31,9 +32,13 @@ baseline. When a disposable loopback OpenSSH service can start, tests use
 the actual Ansible SSH connection plugin, a temporary ssh-agent and
 disposable keys to check negotiation and authentication failures. The
 production controller exclusion is exercised separately through Make and
-the native launcher. Missing Python and administration checks use
-synthetic probe results. Checkout update and replacement tests compare
-the external trust state byte for byte.
+the native launcher. Missing Python uses synthetic probe results. The
+disposable SSH service simulates sudo responses to exercise Ansible's
+passwordless and password-protected become handling, incorrect credentials,
+and destination changes before escalation. A pseudo-terminal test exercises
+the native Ansible prompt through Make and verifies secret input is hidden.
+Checkout update and replacement tests compare the external trust state byte
+for byte.
 
 ## Local qualification results
 
