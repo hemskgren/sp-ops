@@ -1,0 +1,100 @@
+---
+- name: Inspect the staged Chrony source file
+  ansible.builtin.stat:
+    path: /etc/chrony/sources.d/90-sp-ops.sources.pending
+    follow: false
+  register: sp_ops_time_sync_staged_stat
+
+- name: Require a regular root-owned staged file
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_staged_stat.stat.isreg | default(false)
+      - sp_ops_time_sync_staged_stat.stat.uid == 0
+      - sp_ops_time_sync_staged_stat.stat.nlink == 1
+      - not sp_ops_time_sync_staged_stat.stat.wgrp
+      - not sp_ops_time_sync_staged_stat.stat.woth
+    fail_msg: Stage the selected Chrony source policy before activation.
+
+- name: Confirm staged Chrony sources are present
+  ansible.builtin.slurp:
+    src: /etc/chrony/sources.d/90-sp-ops.sources.pending
+  register: sp_ops_time_sync_staged
+
+- name: Require the staged file to match the selected source policy
+  ansible.builtin.assert:
+    that:
+      - >-
+        (sp_ops_time_sync_staged.content | b64decode).splitlines()
+        == ['# BEGIN ANSIBLE MANAGED BLOCK'] + sp_ops_time_sync_approved_lines
+        + ['# END ANSIBLE MANAGED BLOCK']
+
+- name: Resolve approved time source names on the host
+  ansible.builtin.command:
+    argv: [/usr/bin/getent, ahosts, "{{ item }}"]
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_ntp_servers + sp_ops_ntp_pools }}"
+
+- name: Identify the existing managed active file
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_active: >-
+      {{ sp_ops_time_sync_declarations.results
+         | selectattr('source', 'equalto',
+           '/etc/chrony/sources.d/90-sp-ops.sources') | list }}
+
+- name: Refuse to replace an active source file during a live handover
+  ansible.builtin.assert:
+    that:
+      - >-
+        not sp_ops_time_sync_active
+        or sp_ops_time_sync_active[0].content == sp_ops_time_sync_staged.content
+
+- name: Publish new sources without dropping the warmed source
+  when: not sp_ops_time_sync_active
+  block:
+    - name: Publish the approved Chrony source file
+      ansible.builtin.blockinfile:
+        path: /etc/chrony/sources.d/90-sp-ops.sources
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+        block: "{{ sp_ops_time_sync_approved_lines | join('\n') }}"
+      register: sp_ops_time_sync_published
+
+    - name: Load the source file without restarting Chrony
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, reload, sources]
+      changed_when: true
+      when: not ansible_check_mode and sp_ops_time_sync_published.changed
+
+    - name: Observe effective synchronization after the source reload
+      ansible.builtin.include_tasks: observe.yml
+      when: not ansible_check_mode
+
+    - name: Verify effective source isolation after the source reload
+      ansible.builtin.include_tasks: healthy.yml
+      when: not ansible_check_mode
+
+  rescue:
+    - name: Remove only the new source file
+      ansible.builtin.file:
+        path: /etc/chrony/sources.d/90-sp-ops.sources
+        state: absent
+      when:
+        - not ansible_check_mode
+        - sp_ops_time_sync_published.changed | default(false)
+
+    - name: Reload the previous source policy
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, reload, sources]
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - sp_ops_time_sync_published.changed | default(false)
+
+    - name: Stop the activation
+      ansible.builtin.fail:
+        msg: >-
+          Chrony activation failed. Inspect prior policy and synchronization
+          before retrying.

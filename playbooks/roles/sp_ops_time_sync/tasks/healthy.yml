@@ -1,0 +1,26 @@
+---
+- name: Check for unresolved Chrony sources
+  ansible.builtin.command:
+    argv: [/usr/bin/chronyc, activity]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_activity
+
+- name: Verify the selected and surviving sources by their original names
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_approved
+      - >-
+        '0 sources with unknown address'
+        in sp_ops_time_sync_activity.stdout_lines
+      - >-
+        sp_ops_time_sync_sources.stdout_lines
+        | reject('match', sp_ops_time_sync_approved_source_pattern)
+        | list | length == 0
+    fail_msg: No exclusive, healthy synchronization to the approved sources.
+  vars:
+    sp_ops_time_sync_names: >-
+      {{ (sp_ops_ntp_servers + sp_ops_ntp_pools) | map('regex_escape')
+         | join('|') }}
+    sp_ops_time_sync_approved_source_pattern: >-
+      {{ '(?i)^\^,[^,],(' ~ sp_ops_time_sync_names ~ '),' }}

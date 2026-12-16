@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Added guarded Chrony activation on isolated, synchronized daemons and
+  verification by original source name for DNS pools.
 - Added opt-in Chrony source staging and verification of the currently
   selected time source.
 
