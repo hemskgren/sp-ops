@@ -27,7 +27,7 @@ def key(path):
     return path.with_suffix(".pub").read_text()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def ansible_plugins():
     init_plugin_loader()
 
@@ -45,31 +45,53 @@ def ssh_service(tmp_path, monkeypatch, ansible_plugins, case):
     public = key(host_key)
     identity = tmp_path / "operator"
     authorized = write(tmp_path / "authorized", key(identity))
-    unprivileged = case in {"passwordless", "password-protected", "wrong-sudo", "missing-sudo", "sudo-route-drift"}
+    unprivileged = case in {"passwordless", "password-protected", "wrong-sudo", "missing-sudo", "sudo-route-drift"} or (
+        case.startswith("base-") and case != "base-root"
+    )
     remote = write(tmp_path / "remote", f"""#!/usr/bin/python3
 import os
 import shlex
 import sys
 
 command = shlex.split(os.environ["SSH_ORIGINAL_COMMAND"])
+if command[:2] == ["/bin/sh", "-c"]:
+    command = shlex.split(command[2])
+case = {case!r}
+if case.startswith("base-"):
+    from pathlib import Path
+    with Path(__file__).with_name("contacts").open("a") as log:
+        log.write("contact\\n")
 if command[0] == "/usr/bin/timeout":
-    print("os=ubuntu\\nversion=26.04.1 LTS\\narchitecture=x86_64\\npython=3.14.4")
+    print("os=ubuntu\\nversion=26.04.1 LTS\\narchitecture=x86_64")
+    print("python=" if case == "base-no-python" else "python=3.14.4")
     print("administration=" + {"'unavailable'" if unprivileged else "'root'"})
     print("complete=yes")
     sys.exit(0)
+if case == "base-root":
+    assert "/usr/bin/python3" in command
+    os.execv("/bin/sh", ["/bin/sh", "-c", os.environ["SSH_ORIGINAL_COMMAND"]])
 assert command[0] == "/usr/bin/sudo" and "-k" in command
 assert command[command.index("-u") + 1] == "root"
-assert command[-2] == "-c" and command[-1].endswith(" ; /usr/bin/id -u")
+shell = command[command.index("-u") + 2:][:3]
+assert shell[0:2] == ["/bin/sh", "-c"]
+if case.startswith("base-") and case != "base-interactive":
+    assert "-n" in command
 assert {FIXTURE_REPLY!r} not in os.environ["SSH_ORIGINAL_COMMAND"]
-if {case!r} != "passwordless":
+if case not in ("passwordless", "base-apply", "base-plan-reject", "base-route-drift", "base-no-python"):
     if "-n" in command:
         sys.exit("sudo: a password is required")
     sys.stderr.write(command[command.index("-p") + 1])
     sys.stderr.flush()
-    answer = sys.stdin.readline().rstrip("\\n")
-    if answer != {FIXTURE_REPLY!r}:
+    answer = sys.stdin.buffer.readline().rstrip(b"\\n")
+    if answer != {FIXTURE_REPLY.encode()!r}:
         sys.exit("Sorry, try again.")
-print(command[-1].split()[1] + "\\n0")
+if shell[-1].endswith(" ; /usr/bin/id -u"):
+    print(shell[-1].split()[1] + "\\n0")
+else:
+    # Execute only a pipelined Ansible module on the disposable service.
+    # The copied role uses synthetic dpkg-query and apt-get executables.
+    assert case.startswith("base-") and shell[-1].endswith("/usr/bin/python3")
+    os.execv(shell[0], shell)
 """)
     config = write(tmp_path / "sshd_config", f"""ListenAddress 127.0.0.1
 Port {port}
@@ -236,6 +258,12 @@ def resolve_destinations(hosts, effective):
 """)
     env = playbook_env(tmp_path, tmp_path / "external", "node-01")
     args = ["make", "preflight-interactive", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-01"]
+    status, output = run_with_become_prompt(checkout, args, env)
+    assert status == 0, output
+    assert '"sudo_transport"' in output
+
+
+def run_with_become_prompt(checkout, args, env):
     pid, terminal = pty.fork()
     if pid == 0:
         os.chdir(checkout)
@@ -266,8 +294,7 @@ def resolve_destinations(hosts, effective):
         _, status = os.waitpid(pid, 0)
     assert replied, "Ansible did not prompt for become"
     assert FIXTURE_REPLY.encode() not in output, "The synthetic sudo password was echoed"
-    assert os.waitstatus_to_exitcode(status) == 0, output.decode(errors="replace")
-    assert b'"sudo_transport"' in output
+    return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
 
 
 

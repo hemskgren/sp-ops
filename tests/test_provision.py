@@ -1,0 +1,132 @@
+"""Exercise the guarded role through its native module connection."""
+
+import shlex
+import shutil
+import subprocess
+
+import pytest
+
+from test_preflight import ansible_plugins, run_with_become_prompt, ssh_service  # noqa: F401
+from test_validation import ROOT, playbook_env, synthetic_installation, write
+
+MAKE = ["make", "provision", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-01", "CAPABILITIES=base"]
+
+
+@pytest.mark.parametrize(("selection", "policy", "reason"), [
+    (["INSTALLATION="], {}, "explicit ENV, INSTALLATION"),
+    (["TARGET="], {}, "explicit ENV, INSTALLATION"),
+    (["CAPABILITIES="], {"base": True}, "explicit ENV, INSTALLATION"),
+    (["CAPABILITIES=missing"], {}, "Unknown, blank or duplicate"),
+    (["CAPABILITIES=docker"], {"docker": True}, "unavailable"),
+    ([], {}, "disabled in this installation"),
+    (["TARGET=all"], {"base": True}, "Broad, empty and implicit targets"),
+    (["TARGET=managed_hosts"], {"base": True}, "exact alias"),
+    ([], {"base": True}, "unsafe SSH destination rejected"),
+])
+def test_rejected_provisioning_never_reaches_a_role(tmp_path, selection, policy, reason):
+    external = tmp_path / "external"
+    address = "127.0.0.1" if reason == "unsafe SSH destination rejected" else "192.0.2.21"
+    inventory = synthetic_installation(external, hosts={"node-01": {"ansible_host": address}})
+    enable(inventory, policy)
+    env = playbook_env(tmp_path, external, "node-01")
+    completed = subprocess.run(MAKE + selection, cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
+    assert completed.returncode == 2 and reason in completed.stdout, completed.stdout + completed.stderr
+    assert "Add the inspected host" not in completed.stdout
+    assert "Install the ACL package" not in completed.stdout
+
+
+def enable(inventory, policy):
+    config = inventory / "group_vars/all.yml"
+    with config.open("a") as stream:
+        stream.write(f"sp_ops_capabilities: {str(policy).lower()}\n")
+
+
+@pytest.mark.parametrize("case", [
+    "base-apply", "base-interactive", "base-root", "base-plan-reject", "base-route-drift", "base-no-python",
+])
+def test_provision_role_uses_guarded_ssh(ssh_service, tmp_path, case):
+    route, public, _ = ssh_service
+    external = tmp_path / "external"
+    inventory = synthetic_installation(external, hosts={
+        "node-01": {"ansible_host": "127.0.0.1", "ansible_port": route.port, "ansible_user": route.user},
+    })
+    enable(inventory, {"base": True})
+    (inventory.parent / "ssh").mkdir(mode=0o700)
+    write(inventory.parent / "ssh/known_hosts", f"[127.0.0.1]:{route.port} {public}")
+    checkout = role_fixture(tmp_path, route.port, case)
+    env = playbook_env(tmp_path, external, "node-01")
+    original = {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()}
+
+    def run(*options):
+        return subprocess.run(MAKE + list(options), cwd=checkout, env=env,
+                              text=True, capture_output=True, timeout=45)
+
+    state = tmp_path / "installed"
+    if case == "base-interactive":
+        status, output = run_with_become_prompt(checkout, MAKE + ["ASK_BECOME_PASS=1"], env)
+        assert status == 0 and state.is_file(), output
+    elif case in {"base-apply", "base-root"}:
+        rejected = subprocess.run(
+            ["/bin/sh", "playbooks/validate-local.sh", "provision"], cwd=checkout,
+            env={**env, "SP_OPS_CAPABILITIES": "unknown"}, text=True, capture_output=True, timeout=30,
+        )
+        assert rejected.returncode == 2 and "Unknown, blank or duplicate" in rejected.stdout
+        assert not state.exists() and not (tmp_path / "contacts").exists()
+        preview = run("CHECK=1")
+        assert preview.returncode == 0 and "changed=1" in preview.stdout, preview.stdout + preview.stderr
+        assert not state.exists()
+        applied = run()
+        assert applied.returncode == 0 and state.read_text() == "one install", applied.stdout + applied.stderr
+        repeat = run()
+        assert repeat.returncode == 0 and "changed=1" not in repeat.stdout, repeat.stdout + repeat.stderr
+        assert state.read_text() == "one install"
+    else:
+        errors = {
+            "base-plan-reject": "must propose only installing",
+            "base-route-drift": "destination changed after inspection",
+            "base-no-python": "requires target Python",
+        }
+        rejected = run()
+        assert rejected.returncode != 0 and errors[case] in rejected.stdout, rejected.stdout + rejected.stderr
+        assert not state.exists()
+    assert (tmp_path / "contacts").is_file()
+    assert {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()} == original
+
+
+def role_fixture(tmp_path, port, case):
+    checkout = tmp_path / "checkout"
+    shutil.copytree(ROOT / "playbooks", checkout / "playbooks", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(ROOT / "Makefile", checkout / "Makefile")
+    (checkout / ".venv").symlink_to(ROOT / ".venv", target_is_directory=True)
+    with (checkout / "playbooks/action_plugins/sp_ops_validate.py").open("a") as fixture:
+        # Allow only the disposable loopback destination in the test copy.
+        fixture.write(f"""
+
+def resolve_destinations(hosts, effective):
+    assert list(hosts) == ["node-01"]
+    assert effective["node-01"].destination == "127.0.0.1"
+    assert effective["node-01"].port == {port}
+    if {case!r} == "base-route-drift" and Path({str(tmp_path / "simulated")!r}).exists():
+        return []
+    return [{{"host": "node-01", "destination": "127.0.0.1", "port": {port}, "addresses": ["127.0.0.1"]}}]
+""")
+    query = write(tmp_path / "dpkg-query", f"""#!/bin/sh
+if test -f {shlex.quote(str(tmp_path / "installed"))}; then printf installed; else exit 1; fi
+""")
+    apt = write(tmp_path / "apt-get", f"""#!/bin/sh
+test "$#" = 6 && test "$6" = acl || exit 3
+if test "$1" = --simulate; then
+    touch {shlex.quote(str(tmp_path / "simulated"))}
+    printf '%s\\n' 'Inst acl (fixture)' 'Conf acl (fixture)'
+    if test {case} = base-plan-reject; then printf '%s\\n' 'Inst unintended (fixture)'; fi
+elif test "$1" = --assume-yes; then
+    (set -C; printf '%s' 'one install' > {shlex.quote(str(tmp_path / "installed"))})
+else
+    exit 3
+fi
+""")
+    for path in (query, apt):
+        path.chmod(0o700)
+    tasks = checkout / "playbooks/roles/sp_ops_base/tasks/main.yml"
+    tasks.write_text(tasks.read_text().replace("/usr/bin/dpkg-query", str(query)).replace("/usr/bin/apt-get", str(apt)))
+    return checkout

@@ -36,8 +36,10 @@ the destination guard immediately before the native Ansible SSH connection.
 It binds one inspected numeric address, including scope, user, port, address
 family and a private copy of the inspected baseline and trust file. The
 explicit profile, fixed arguments and cleared Ansible environment exclude
-ambient SSH config, proxies, reused sessions and forwarding. Future write
-paths must enforce the same guard on their actual transport. Bastions
+ambient SSH config, proxies, reused sessions and forwarding. The base role
+uses the native SSH transport with the same route and trust snapshot, and
+revalidates immediately before each module connection. It uses pipelining
+and requires successful preflight within the same invocation. Bastions
 require separate qualification.
 
 Preflight's sudo check revalidates the destination before a fresh SSH

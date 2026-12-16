@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added opt-in base provisioning for the Ubuntu ACL tools, including a
+  preview and guarded, idempotent application on a single selected host.
+
 - Added an interactive Ansible sudo prompt for guarded, read-only host
   preflight alongside the default passwordless check.
 

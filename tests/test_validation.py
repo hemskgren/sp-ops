@@ -201,7 +201,7 @@ def test_target_is_exact(target):
 
 @pytest.mark.parametrize(("policy", "requested", "message"), [
     ({}, "docker", "disabled"),
-    ({"base": True}, "base", "unavailable"),
+    ({"docker": True}, "docker", "unavailable"),
     ({"docker": False}, "docker", "disabled"),
     ({}, "missing", "Unknown, blank or duplicate"),
     ({}, "base,base", "Unknown, blank or duplicate"),
@@ -392,6 +392,8 @@ def test_checkout_update_preserves_external_settings(tmp_path):
     for name in (".gitignore", ".env.example"):
         shutil.copyfile(ROOT / name, source / name)
     shutil.copytree(ROOT / "playbooks", source / "playbooks", ignore=shutil.ignore_patterns("__pycache__"))
+    action = source / "playbooks/action_plugins/sp_ops_validate.py"
+    action.write_text(action.read_text().replace('"base": True,', '"base": False,'))
     git(source, "init", "-q", "--initial-branch=main", "--template=")
     git(source, "add", ".")
     git(source, "commit", "-qm", "Initial validation fixture")
@@ -405,16 +407,15 @@ def test_checkout_update_preserves_external_settings(tmp_path):
     before = native(checkout, env)
     assert before.returncode == 0, before.stdout + before.stderr
 
-    action = source / "playbooks/action_plugins/sp_ops_validate.py"
-    action.write_text(action.read_text().replace('"docker": False,', '"docker": False,\n    "fixture_new": True,'))
+    action.write_text(action.read_text().replace('"base": False,', '"base": True,'))
     git(source, "add", "playbooks/action_plugins/sp_ops_validate.py")
     git(source, "commit", "-qm", "Advertise a synthetic new capability")
     git(checkout, "pull", "--ff-only")
     after = native(checkout, env)
     assert after.returncode == 0 and '"enabled_capabilities": []' in after.stdout, after.stdout + after.stderr
-    env["SP_OPS_CAPABILITIES"] = "fixture_new"
+    env["SP_OPS_CAPABILITIES"] = "base"
     disabled = native(checkout, env)
-    assert disabled.returncode == 2 and "fixture_new is disabled" in disabled.stdout
+    assert disabled.returncode == 2 and "base is disabled" in disabled.stdout
     env["SP_OPS_CAPABILITIES"] = ""
     assert (checkout / ".env").read_text() == config
     replacement = tmp_path / "replacement"
