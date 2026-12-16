@@ -36,13 +36,23 @@
   ansible.builtin.assert:
     that:
       - >-
-        '127.0.0.53' in
-        (sp_ops_dns_caching_resolv_before.content | b64decode)
+        (
+          (sp_ops_dns_caching_resolv_before.content | b64decode).splitlines()
+          | map('regex_replace', '#.*$', '')
+          | select(
+              'match',
+              '^\\s*nameserver\\s+127\\.0\\.0\\.53(?:\\s|$)'
+            )
+          | list | length > 0
+        )
         or
-        (sp_ops_dns_caching_nsswitch.content | b64decode).splitlines()
+        (
+          (sp_ops_dns_caching_nsswitch.content | b64decode).splitlines()
+          | map('regex_replace', '#.*$', '')
         | select('match', '^hosts:')
         | select('search', '(?:^|\\s)resolve(?:\\s|$)')
-        | list | length > 0
+          | list | length > 0
+        )
     fail_msg: >-
       The application resolver must use the 127.0.0.53 stub or
       nss-resolve in /etc/nsswitch.conf.
@@ -85,7 +95,7 @@
       Cache=yes
       StaleRetentionSec={{ sp_ops_dns_stale_retention_seconds }}
   register: sp_ops_dns_caching_config
-  notify: Reload systemd-resolved
+  notify: Reload or restart systemd-resolved
 
 - name: Apply and verify the cache policy transaction
   when: not ansible_check_mode
@@ -161,9 +171,12 @@
           - >-
             sp_ops_dns_caching_resolv_after.content ==
             sp_ops_dns_caching_resolv_before.content
+          - >-
+            sp_ops_dns_caching_status_after.stdout ==
+            sp_ops_dns_caching_status_before.stdout
         fail_msg: >-
-          The DNS caching role changed /etc/resolv.conf. Preserve upstream,
-          DHCP, per-link and split-DNS configuration separately.
+          The DNS caching role changed /etc/resolv.conf or effective resolver
+          status. Preserve upstream, DHCP, per-link and split-DNS settings.
   rescue:
     - name: Restore the exact previous managed drop-in
       ansible.builtin.copy:
@@ -180,16 +193,17 @@
         state: absent
       when: not sp_ops_dns_caching_previous_stat.stat.exists
 
-    - name: Reload systemd-resolved after rollback
+    - name: Reload or restart systemd-resolved after rollback
       ansible.builtin.command:
-        argv: [/usr/bin/systemctl, reload, systemd-resolved.service]
+        argv: [/usr/bin/systemctl, reload-or-restart, systemd-resolved.service]
       changed_when: true
 
     - name: Fail after restoring the previous resolved configuration
       ansible.builtin.fail:
         msg: >-
           DNS cache configuration or verification failed. The exact previous
-          managed drop-in was restored and systemd-resolved was reloaded.
+          managed drop-in was restored and systemd-resolved was reloaded or
+          restarted.
 
 - name: Report effective DNS cache state
   ansible.builtin.debug:

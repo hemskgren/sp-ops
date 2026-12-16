@@ -11,15 +11,24 @@ DNS_GETENT_TIMEOUT_SECONDS = 5
 
 
 def dns_fixture(tmp_path, retention, case="ok"):
-    resolv = write(tmp_path / "resolv.conf", "nameserver 127.0.0.53\noptions edns0 trust-ad\n")
-    nsswitch = write(tmp_path / "nsswitch.conf", "hosts: resolve [!UNAVAIL=return] dns files\n")
+    if case == "nss-resolve":
+        resolv_content = "nameserver 192.0.2.53\n"
+        nsswitch_content = "hosts: files resolve [!UNAVAIL=return] dns\n"
+    elif case == "commented-resolve":
+        resolv_content = "# nameserver 127.0.0.53\nnameserver 192.0.2.53\n"
+        nsswitch_content = "hosts: files dns # resolve\n"
+    else:
+        resolv_content = "nameserver 127.0.0.53\noptions edns0 trust-ad\n"
+        nsswitch_content = "hosts: resolve [!UNAVAIL=return] dns files\n"
+    resolv = write(tmp_path / "resolv.conf", resolv_content)
+    nsswitch = write(tmp_path / "nsswitch.conf", nsswitch_content)
     dropin_dir = tmp_path / "resolved.conf.d"
     dropin_dir.mkdir(mode=0o755)
     reload_count = tmp_path / "reload-count"
     systemctl = write(tmp_path / "systemctl", f"""#!/bin/sh
 if [ "$1" = is-active ]; then
   test "$2" = systemd-resolved.service
-elif [ "$1" = reload ]; then
+elif [ "$1" = reload-or-restart ]; then
   test "$2" = systemd-resolved.service
   if [ "{case}" = reload-failure ] && [ ! -f {reload_count}.restored ]; then
     touch {reload_count}.restored
@@ -30,9 +39,15 @@ else
   exit 2
 fi
 """)
-    resolvectl = write(tmp_path / "resolvectl", """#!/bin/sh
+    resolvectl = write(tmp_path / "resolvectl", f"""#!/bin/sh
 case "$1" in
-  status) printf '%s\\n' 'Link 2 (eth0)' '  DNS Servers: 192.0.2.53' '  DNS Domain: corp.example' ;;
+      status)
+        if [ "{case}" = status-drift ] && [ -f {reload_count} ]; then
+          printf '%s\\n' 'Link 2 (eth0)' '  DNS Servers: 192.0.2.54' '  DNS Domain: corp.example'
+        else
+          printf '%s\\n' 'Link 2 (eth0)' '  DNS Servers: 192.0.2.53' '  DNS Domain: corp.example'
+        fi
+        ;;
   query) printf '%s\\n' 'localhost: 127.0.0.1' ;;
   statistics) printf '%s\\n' 'Cache' '  Current Cache Size: 4' '  Transactions: 12' ;;
   *) exit 2 ;;
@@ -77,9 +92,9 @@ fi
     handler = write(
         tmp_path / "handler.yml",
         f"""---
-- name: Reload systemd-resolved
+- name: Reload or restart systemd-resolved
   ansible.builtin.command:
-    argv: [{systemctl}, reload, systemd-resolved.service]
+    argv: [{systemctl}, reload-or-restart, systemd-resolved.service]
   changed_when: true
 """,
     )
@@ -130,6 +145,22 @@ def test_dns_cache_is_idempotent_and_stale_default_is_zero(tmp_path):
     assert reload_count.read_text() == "x"
 
 
+def test_dns_cache_accepts_nss_resolve_without_local_stub(tmp_path):
+    run, _, _, _ = dns_fixture(tmp_path, 0, "nss-resolve")
+    result = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "nss_verified" in result.stdout
+
+
+def test_dns_cache_does_not_mistake_resolver_comments_for_active_paths(tmp_path):
+    run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 0, "commented-resolve")
+    result = run()
+    assert result.returncode != 0
+    assert "must use the 127.0.0.53 stub or nss-resolve" in result.stdout
+    assert not (dropin_dir / "90-sp-ops.conf").exists()
+    assert not reload_count.exists()
+
+
 def test_dns_cache_accepts_initial_bounded_stale_retention(tmp_path):
     run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30)
     apply = run()
@@ -147,11 +178,11 @@ def test_dns_cache_does_not_override_record_or_negative_ttl(tmp_path):
     assert "SOA" not in text
 
 
-def test_dns_cache_reloads_and_rolls_back_on_reload_failure(tmp_path):
+def test_dns_cache_reloads_or_restarts_and_rolls_back_on_failure(tmp_path):
     run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30, "reload-failure")
     result = run()
     assert result.returncode != 0
-    assert "restored and systemd-resolved was reloaded" in result.stdout
+    assert "restored and systemd-resolved was reloaded or" in result.stdout
     assert not (dropin_dir / "90-sp-ops.conf").exists()
     assert reload_count.read_text() == "x"
 
@@ -163,6 +194,17 @@ def test_dns_cache_verification_failure_restores_exact_previous(tmp_path):
     result = run()
     assert result.returncode != 0
     assert "does not contain the selected cache policy" in result.stdout
+    assert previous.read_text() == "[Resolve]\nCache=no\nStaleRetentionSec=5\n"
+    assert reload_count.read_text() == "xx"
+
+
+def test_dns_cache_rolls_back_if_effective_link_dns_changes(tmp_path):
+    run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30, "status-drift")
+    previous = dropin_dir / "90-sp-ops.conf"
+    previous.write_text("[Resolve]\nCache=no\nStaleRetentionSec=5\n")
+    result = run()
+    assert result.returncode != 0
+    assert "The DNS caching role changed" in result.stdout
     assert previous.read_text() == "[Resolve]\nCache=no\nStaleRetentionSec=5\n"
     assert reload_count.read_text() == "xx"
 

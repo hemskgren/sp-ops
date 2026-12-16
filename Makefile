@@ -1,4 +1,4 @@
-.PHONY: help setup test lint validate validate-ssh preflight preflight-interactive provision
+.PHONY: help setup test lint validate validate-ssh preflight preflight-interactive provision qualify-dns
 
 unexport ENV INSTALLATION TARGET CAPABILITIES CHECK ASK_BECOME_PASS TIME_ACTION
 
@@ -11,6 +11,7 @@ help:
 	@echo "preflight  Inspect one approved prepared host over SSH"
 	@echo "preflight-interactive  Inspect one approved host and prompt for its sudo password"
 	@echo "provision  Apply one approved capability to one host (CHECK=1 previews; ASK_BECOME_PASS=1 prompts)"
+	@echo "qualify-dns  Run isolated systemd-resolved DNS qualification with interactive sudo"
 
 setup:
 	uv sync --locked
@@ -23,10 +24,10 @@ lint:
 	.venv/bin/yamllint inventories/examples playbooks/*.yml playbooks/roles requirements.yml
 	.venv/bin/ansible-lint --offline requirements.yml inventories/examples/*/*.yml inventories/examples/*/*/*.yml playbooks/*.yml playbooks/roles
 
-validate validate-ssh preflight preflight-interactive provision: export SP_OPS_ENV := $(value ENV)
-validate validate-ssh preflight preflight-interactive provision: export SP_OPS_INSTALLATION := $(value INSTALLATION)
-validate validate-ssh preflight preflight-interactive provision: export SP_OPS_TARGET := $(value TARGET)
-validate validate-ssh preflight preflight-interactive provision: export SP_OPS_CAPABILITIES := $(value CAPABILITIES)
+validate validate-ssh preflight preflight-interactive provision qualify-dns: export SP_OPS_ENV := $(value ENV)
+validate validate-ssh preflight preflight-interactive provision qualify-dns: export SP_OPS_INSTALLATION := $(value INSTALLATION)
+validate validate-ssh preflight preflight-interactive provision qualify-dns: export SP_OPS_TARGET := $(value TARGET)
+validate validate-ssh preflight preflight-interactive provision qualify-dns: export SP_OPS_CAPABILITIES := $(value CAPABILITIES)
 validate: export SP_OPS_VALIDATE_SSH := 0
 validate-ssh preflight preflight-interactive: export SP_OPS_VALIDATE_SSH := 1
 validate validate-ssh: export SP_OPS_PREFLIGHT := 0
@@ -44,5 +45,25 @@ provision:
 	esac; \
 	set -- provision; \
 	if [ "$$SP_OPS_CHECK" = 1 ]; then set -- "$$@" --check; fi; \
+	if [ "$$SP_OPS_ASK_BECOME_PASS" = 1 ]; then set -- "$$@" --ask-become-pass; fi; \
+	/bin/sh playbooks/validate-local.sh "$$@"
+
+qualify-dns: export SP_OPS_ASK_BECOME_PASS := $(value ASK_BECOME_PASS)
+qualify-dns: export SP_OPS_CHECK := $(value CHECK)
+qualify-dns: export SP_OPS_TIME_ACTION := $(value TIME_ACTION)
+qualify-dns:
+	test "$$SP_OPS_ASK_BECOME_PASS" = 1 || { \
+	    printf '%s\n' 'qualify-dns requires ASK_BECOME_PASS=1 from a terminal.' >&2; exit 2; \
+	}; \
+	test "$$SP_OPS_CAPABILITIES" = dns_caching || { \
+	    printf '%s\n' 'qualify-dns requires CAPABILITIES=dns_caching.' >&2; exit 2; \
+	}; \
+	test -z "$$SP_OPS_CHECK" || { \
+	    printf '%s\n' 'qualify-dns does not support CHECK or check mode.' >&2; exit 2; \
+	}; \
+	test -z "$$SP_OPS_TIME_ACTION" || { \
+	    printf '%s\n' 'qualify-dns does not support TIME_ACTION.' >&2; exit 2; \
+	}; \
+	set -- qualify-dns; \
 	if [ "$$SP_OPS_ASK_BECOME_PASS" = 1 ]; then set -- "$$@" --ask-become-pass; fi; \
 	/bin/sh playbooks/validate-local.sh "$$@"

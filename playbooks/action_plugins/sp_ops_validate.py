@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import NamedTuple
 
@@ -726,8 +727,12 @@ def run_preflight(loader, snapshot, host, route, destination, pins, *, become_pa
 
 def provision_snapshot():
     directory = os.environ.get("SP_OPS_RUN_DIR")
-    require(os.environ.get("SP_OPS_OPERATION") == "provision" and directory,
-            "Provisioning requires the SP-OPS launcher. Use make provision or the documented native command.")
+    require(
+        os.environ.get("SP_OPS_OPERATION") in {"provision", "qualify_dns"}
+        and directory,
+        "Provisioning requires the SP-OPS launcher. Use make provision or "
+        "make qualify-dns.",
+    )
     return read_directory(Path(directory)) / "provision"
 
 
@@ -742,6 +747,13 @@ class ActionModule(ActionBase):
         args = self._task.args
         try:
             provision = args.get("provision", False)
+            dns_qualification = args.get("dns_qualification", False)
+            require(type(dns_qualification) is bool,
+                    "dns_qualification must be a YAML boolean.")
+            require(not dns_qualification or provision,
+                    "DNS qualification requires the guarded provisioning path.")
+            require(not dns_qualification or not self._task.check_mode,
+                    "DNS qualification does not support check mode.")
             environment = args.get("environment", os.environ.get("SP_OPS_ENV", ""))
             installation = args.get("installation", os.environ.get("SP_OPS_INSTALLATION", ""))
             requested = args.get("capabilities", os.environ.get("SP_OPS_CAPABILITIES", ""))
@@ -783,6 +795,15 @@ class ActionModule(ActionBase):
                         capability = requested.strip()
                         require(capability in {"base", "time_sync", "dns_caching"},
                                 "Select one capability: base, time_sync or dns_caching.")
+                        if dns_qualification:
+                            require(capability == "dns_caching",
+                                    "DNS qualification requires CAPABILITIES=dns_caching.")
+                            require(
+                                hosts[target].get(
+                                    "sp_ops_dns_stale_retention_seconds", 0
+                                ) == 0,
+                                "DNS qualification requires persistent stale retention to be zero.",
+                            )
                         if capability == "time_sync":
                             ntp_policy = hosts[target].get("sp_ops_ntp_policy", "preserve")
                             time_action = time_action or ("stage" if ntp_policy == "explicit" else "verify")
@@ -847,6 +868,11 @@ class ActionModule(ActionBase):
                             "sp_ops_dns_stale_retention_seconds", 0
                         ),
                     )
+                    if dns_qualification:
+                        result["selection"].update(
+                            dns_qualification=True,
+                            dns_qualification_id=uuid.uuid4().hex[:8],
+                        )
             if report is not None:
                 result["selection"]["preflight"] = report
                 if report["prerequisite_errors"]:

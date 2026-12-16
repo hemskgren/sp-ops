@@ -1,0 +1,100 @@
+---
+- name: Require the persistent cache policy to retain no stale records
+  ansible.builtin.assert:
+    that:
+      - sp_ops_dns_stale_retention_seconds == 0
+    fail_msg: >-
+      Set the persistent stale retention to zero before running DNS
+      qualification.
+
+- name: Check systemd-resolved is active
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, systemd-resolved.service]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_dns_qualification_service
+  failed_when: sp_ops_dns_qualification_service.rc != 0
+
+- name: Read the persistent merged resolved configuration
+  ansible.builtin.command:
+    argv: [/usr/bin/systemd-analyze, cat-config, systemd/resolved.conf]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_dns_qualification_persistent
+
+- name: >-
+    Require the persistent cache policy to be enabled with zero stale
+    retention
+  ansible.builtin.assert:
+    that:
+      - >-
+        (
+          sp_ops_dns_qualification_persistent.stdout
+          | regex_findall('(?m)^Cache=(.+)$')
+          | last | default('')
+        ) == 'yes'
+      - >-
+        (
+          sp_ops_dns_qualification_persistent.stdout
+          | regex_findall('(?m)^StaleRetentionSec=(.+)$')
+          | last | default('')
+        ) == '0'
+    fail_msg: >-
+      First apply the dns_caching capability with stale retention set to zero.
+
+- name: Check the temporary qualification directory does not exist
+  ansible.builtin.stat:
+    path: /run/sp-ops-dns-qualification
+  register: sp_ops_dns_qualification_root
+
+- name: Check the temporary resolved overlay does not exist
+  ansible.builtin.stat:
+    path: /run/systemd/resolved.conf.d/zzzz-sp-ops-dns-qualification.conf
+  register: sp_ops_dns_qualification_overlay
+
+- name: Read existing network namespace names
+  ansible.builtin.command:
+    argv: [/usr/sbin/ip, netns, list]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_dns_qualification_namespaces
+
+- name: Check the temporary host-side test link name
+  ansible.builtin.command:
+    argv: [/usr/sbin/ip, -j, link, show, dev, spopsq0]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_dns_qualification_link
+  failed_when: sp_ops_dns_qualification_link.rc not in [0, 1, 2]
+
+- name: Check the fixture and watchdog unit names
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/systemctl
+      - show
+      - --property=LoadState
+      - --value
+      - "{{ item }}"
+  check_mode: false
+  changed_when: false
+  register: sp_ops_dns_qualification_units
+  failed_when: sp_ops_dns_qualification_units.rc != 0
+  loop:
+    - sp-ops-dns-qualification-fixture.service
+    - sp-ops-dns-qualification-watchdog.timer
+    - sp-ops-dns-qualification-watchdog.service
+
+- name: Require temporary names to be unused
+  ansible.builtin.assert:
+    that:
+      - not sp_ops_dns_qualification_root.stat.exists
+      - not sp_ops_dns_qualification_overlay.stat.exists
+      - "'spopsdnsq' not in sp_ops_dns_qualification_namespaces.stdout"
+      - sp_ops_dns_qualification_link.rc != 0
+      - >-
+        sp_ops_dns_qualification_units.results
+        | selectattr('stdout', 'equalto', 'not-found')
+        | list | length == 3
+    fail_msg: >-
+      A DNS qualification resource name is already in use; inspect it before
+      retrying.

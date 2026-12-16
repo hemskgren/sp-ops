@@ -4,6 +4,10 @@
 - Added opt-in systemd-resolved host DNS caching without replacing DHCP,
   upstream, per-link or split-DNS settings. Stale retention is disabled by
   default and is separately configurable.
+- Added a guarded, isolated DNS qualification workflow for application-path
+  positive and negative caching, stale retention, upstream recovery and cleanup.
+- Resolved is reloaded when supported, with restart fallback only after a
+  managed policy change.
 
 - Added guarded Chrony activation on isolated, synchronized daemons and
   verification by original source name for DNS pools.

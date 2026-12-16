@@ -5,9 +5,9 @@ independent installations over SSH. It uses Ansible Core, a thin Make interface
 and a project-local Python environment managed by uv.
 
 **Current scope — local configuration and SSH trust validation, read-only
-host preflight, and opt-in base and time provisioning.** Ubuntu 26.04.1 LTS
-amd64 is the initial managed platform. Live base provisioning qualification
-remains pending.
+host preflight, and opt-in base, time and host DNS caching provisioning.**
+Ubuntu 26.04.1 LTS amd64 is the initial managed platform. Live base
+provisioning and DNS caching qualification remain pending.
 
 ## Try the local checks
 
