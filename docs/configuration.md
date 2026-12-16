@@ -48,10 +48,11 @@ Declare `sp_ops_schema_version: 1`, `sp_ops_environment` and
 The two names must match the selected directory. An optional
 `sp_ops_capabilities` map belongs in that same file. Use boolean values.
 The recognized keys are `base`, `admin_access`, `ssh_hardening`, `firewall`,
-`security_updates`, `time_sync`, `logging` and `docker`. Omitted capabilities
+`security_updates`, `time_sync`, `logging`, `dns_caching` and `docker`. Omitted capabilities
 are disabled. A policy may record an enabled capability for future use.
-The available roles are [base provisioning](base-provisioning.md) and
-[time synchronization](time-synchronization.md).
+The available roles are [base provisioning](base-provisioning.md),
+[time synchronization](time-synchronization.md) and
+[DNS caching](dns-caching.md).
 [Capability decision](adr/0004-capabilities.md)
 
 The connection settings accepted in this phase are `ansible_host`,

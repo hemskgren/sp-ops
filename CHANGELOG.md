@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- Added opt-in systemd-resolved host DNS caching without replacing DHCP,
+  upstream, per-link or split-DNS settings. Stale retention is disabled by
+  default and is separately configurable.
+
 - Added guarded Chrony activation on isolated, synchronized daemons and
   verification by original source name for DNS pools.
 - Added opt-in Chrony source staging and verification of the currently

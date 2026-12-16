@@ -33,11 +33,13 @@ CAPABILITIES = {
     "time_sync": True,
     "logging": False,
     "docker": False,
+    "dns_caching": True,
 }
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
     "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_policy",
     "sp_ops_ntp_servers", "sp_ops_ntp_pools",
+    "sp_ops_dns_stale_retention_seconds",
 }
 CONNECTION_KEYS = {"ansible_host", "ansible_connection", "ansible_port", "ansible_user"}
 ENV_KEYS = {"SP_OPS_LOCAL", "SP_OPS_DEFAULT_ENV", "SP_OPS_DEFAULT_INSTALLATION"}
@@ -250,6 +252,10 @@ def validate_policy(values, environment, installation, requested):
     for name in selected:
         require(enabled.get(name, False), f"Capability {name} is disabled in this installation.")
         require(CAPABILITIES[name], f"Capability {name} is unavailable in this version of SP-OPS.")
+    if "dns_caching" in selected:
+        retention = values.get("sp_ops_dns_stale_retention_seconds", 0)
+        require(type(retention) is int and 0 <= retention <= 3600,
+                "sp_ops_dns_stale_retention_seconds must be an integer from 0 through 3600.")
     ntp_policy = values.get("sp_ops_ntp_policy", "preserve")
     require(ntp_policy in ("preserve", "provider", "explicit"),
             "sp_ops_ntp_policy must be preserve, provider or explicit.")
@@ -775,7 +781,8 @@ class ActionModule(ActionBase):
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
                         capability = requested.strip()
-                        require(capability in {"base", "time_sync"}, "Select one capability: base or time_sync.")
+                        require(capability in {"base", "time_sync", "dns_caching"},
+                                "Select one capability: base, time_sync or dns_caching.")
                         if capability == "time_sync":
                             ntp_policy = hosts[target].get("sp_ops_ntp_policy", "preserve")
                             time_action = time_action or ("stage" if ntp_policy == "explicit" else "verify")
@@ -812,9 +819,12 @@ class ActionModule(ActionBase):
             if provision:
                 result["selection"].update(
                     capabilities=[capability], mode="check" if self._task.check_mode else "apply",
-                    intended_change="Install the acl package if it is missing, using existing APT metadata.",
                 )
-                if capability == "time_sync":
+                if capability == "base":
+                    result["selection"]["intended_change"] = (
+                        "Install the acl package if it is missing, using existing APT metadata."
+                    )
+                elif capability == "time_sync":
                     intent = {
                         "stage": "Stage approved Chrony sources without reloading.",
                         "activate": "Activate staged sources on an isolated, synchronized Chrony daemon.",
@@ -826,6 +836,16 @@ class ActionModule(ActionBase):
                         ntp_servers=hosts[target].get("sp_ops_ntp_servers", []),
                         ntp_pools=hosts[target].get("sp_ops_ntp_pools", []),
                         time_action=time_action,
+                    )
+                elif capability == "dns_caching":
+                    result["selection"].update(
+                        intended_change=(
+                            "Configure the existing systemd-resolved cache and retain "
+                            "existing upstream, per-link and split-DNS settings."
+                        ),
+                        dns_stale_retention_seconds=hosts[target].get(
+                            "sp_ops_dns_stale_retention_seconds", 0
+                        ),
                     )
             if report is not None:
                 result["selection"]["preflight"] = report

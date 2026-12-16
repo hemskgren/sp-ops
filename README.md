@@ -35,6 +35,7 @@ Review [base provisioning](docs/base-provisioning.md) before approving any
 package change.
 Review the [Chrony source staging workflow](docs/time-synchronization.md)
 before approving a time policy change.
+Review [host DNS caching](docs/dns-caching.md) before approving resolver policy.
 
 ## Guide
 

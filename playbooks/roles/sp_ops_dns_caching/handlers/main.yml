@@ -1,0 +1,6 @@
+---
+- name: Reload systemd-resolved
+  ansible.builtin.systemd_service:
+    name: systemd-resolved.service
+    daemon_reload: true
+    state: reloaded

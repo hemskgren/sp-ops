@@ -203,6 +203,7 @@ def test_target_is_exact(target):
     ({}, "docker", "disabled"),
     ({"docker": True}, "docker", "unavailable"),
     ({"docker": False}, "docker", "disabled"),
+    ({}, "dns_caching", "disabled"),
     ({}, "missing", "Unknown, blank or duplicate"),
     ({}, "base,base", "Unknown, blank or duplicate"),
     ({}, "base,", "Unknown, blank or duplicate"),
@@ -214,6 +215,17 @@ def test_capability_gate(policy, requested, message):
               "sp_ops_capabilities": policy}
     with pytest.raises(validation.InvalidConfiguration, match=message):
         validation.validate_policy(values, "lab", "example-a", requested)
+
+
+def test_dns_cache_stale_retention_validation():
+    values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
+              "sp_ops_installation": "example-a",
+              "sp_ops_capabilities": {"dns_caching": True}}
+    assert validation.validate_policy(values, "lab", "example-a", "dns_caching")
+    for retention in (-1, 3601, 30.0, True, "30"):
+        invalid = {**values, "sp_ops_dns_stale_retention_seconds": retention}
+        with pytest.raises(validation.InvalidConfiguration, match="0 through 3600"):
+            validation.validate_policy(invalid, "lab", "example-a", "dns_caching")
 
 
 @pytest.mark.parametrize("directive", [
