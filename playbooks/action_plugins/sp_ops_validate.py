@@ -30,13 +30,13 @@ CAPABILITIES = {
     "ssh_hardening": False,
     "firewall": False,
     "security_updates": False,
-    "time_sync": False,
+    "time_sync": True,
     "logging": False,
     "docker": False,
 }
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
-    "sp_ops_installation", "sp_ops_capabilities",
+    "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_servers",
 }
 CONNECTION_KEYS = {"ansible_host", "ansible_connection", "ansible_port", "ansible_user"}
 ENV_KEYS = {"SP_OPS_LOCAL", "SP_OPS_DEFAULT_ENV", "SP_OPS_DEFAULT_INSTALLATION"}
@@ -249,6 +249,21 @@ def validate_policy(values, environment, installation, requested):
     for name in selected:
         require(enabled.get(name, False), f"Capability {name} is disabled in this installation.")
         require(CAPABILITIES[name], f"Capability {name} is unavailable in this version of SP-OPS.")
+    if "sp_ops_ntp_servers" in values or "time_sync" in selected:
+        servers = values.get("sp_ops_ntp_servers")
+        require(isinstance(servers, list) and 1 <= len(servers) <= 8
+                and all(valid_host(server) and "%" not in server for server in servers),
+                "Declare one to eight literal NTP server names or addresses in sp_ops_ntp_servers.")
+        normalized = [server.casefold().rstrip(".") for server in servers]
+        require(len(set(normalized)) == len(normalized), "Declare each NTP server only once.")
+        for server in normalized:
+            require(server != "localhost" and not server.endswith(".localhost"),
+                    "NTP servers must identify external time sources, not localhost.")
+            try:
+                address = normalize_ip(server)
+            except ValueError:
+                continue
+            require(not local_or_unsafe(address, set()), "Unsafe NTP server address.")
     return [name for name, state in enabled.items() if state]
 
 
@@ -746,7 +761,8 @@ class ActionModule(ActionBase):
                 if provision or preflight == "1":
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
-                        require(requested.strip() == "base", "Select CAPABILITIES=base for this provisioning play.")
+                        capability = requested.strip()
+                        require(capability in {"base", "time_sync"}, "Select one capability: base or time_sync.")
                     baseline = snapshot / "baseline"
                     baseline.write_bytes(SSH_BASELINE.read_bytes())
                     trust = validate_ssh_trust(install, snapshot, destinations, effective, baseline)
@@ -776,10 +792,16 @@ class ActionModule(ActionBase):
             if trust is not None:
                 result["selection"]["ssh_trust"] = trust
             if provision:
+                intent = {
+                    "base": "Install the acl package if it is missing, using existing APT metadata.",
+                    "time_sync": "Stage chrony sources without activating them and verify the current time source.",
+                }
                 result["selection"].update(
-                    capabilities=["base"], mode="check" if self._task.check_mode else "apply",
-                    intended_change="Install the acl package if it is missing, using existing APT metadata.",
+                    capabilities=[capability], mode="check" if self._task.check_mode else "apply",
+                    intended_change=intent[capability],
                 )
+                if capability == "time_sync":
+                    result["selection"]["ntp_servers"] = hosts[target]["sp_ops_ntp_servers"]
             if report is not None:
                 result["selection"]["preflight"] = report
                 if report["prerequisite_errors"]:

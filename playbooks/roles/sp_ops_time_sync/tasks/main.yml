@@ -1,0 +1,140 @@
+---
+- name: Check that the existing chrony service is active
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, chrony.service]
+  check_mode: false
+  changed_when: false
+
+- name: Read expanded chrony configuration without starting a daemon
+  ansible.builtin.command:
+    argv: [/usr/sbin/chronyd, -p, -f, /etc/chrony/chrony.conf]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_config
+
+- name: Read timezone and RTC convention without changing either
+  ansible.builtin.command:
+    argv: [/usr/bin/timedatectl, show, -p, Timezone, -p, LocalRTC]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_clock
+
+- name: Require UTC timezone and a UTC RTC convention
+  ansible.builtin.assert:
+    that:
+      - >-
+        'Timezone=Etc/UTC' in sp_ops_time_sync_clock.stdout_lines
+        or 'Timezone=UTC' in sp_ops_time_sync_clock.stdout_lines
+      - "'LocalRTC=no' in sp_ops_time_sync_clock.stdout_lines"
+    fail_msg: >-
+      Prepare the host with a UTC timezone and UTC RTC convention before
+      staging time sources. Review RTC changes separately.
+
+- name: Require the supported chrony source directory
+  ansible.builtin.assert:
+    that:
+      - >-
+        sp_ops_time_sync_config.stdout_lines
+        | select('match', '^sourcedir +/etc/chrony/sources[.]d( |$)')
+        | list | length > 0
+    fail_msg: The existing Chrony configuration must use /etc/chrony/sources.d.
+
+- name: Read chrony clock tracking
+  ansible.builtin.command:
+    argv: [/usr/bin/chronyc, -n, -c, tracking]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_tracking
+
+- name: Read currently selected sources using their configured names
+  ansible.builtin.command:
+    argv: [/usr/bin/chronyc, -N, -c, sources]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_time_sync_sources
+
+- name: Report current synchronization before staging
+  ansible.builtin.debug:
+    msg:
+      synchronized_to_approved_source: >-
+        {{ sp_ops_time_sync_track | length == 14
+           and sp_ops_time_sync_track[-1] == 'Normal'
+           and sp_ops_time_sync_track[0] != '7F7F0101'
+           and 1 <= sp_ops_time_sync_track[2] | int <= 15
+           and sp_ops_time_sync_offset is match('^[+-]?[0-9]+([.][0-9]+)?$')
+           and sp_ops_time_sync_selected | length == 1
+           and sp_ops_time_sync_peer | length == 10
+           and sp_ops_time_sync_peer[2] | lower | regex_replace('[.]$', '')
+               in sp_ops_ntp_servers | map('lower')
+               | map('regex_replace', '[.]$', '') | list
+           and sp_ops_time_sync_peer[5] is match('^[0-7]*[1-7][0-7]*$')
+           and sp_ops_time_sync_peer[6] is match('^[0-9]+$')
+           and 0 <= sp_ops_time_sync_peer[6] | int
+               <= 2 * (2 ** (sp_ops_time_sync_peer[4] | int)) }}
+      selected_source: "{{ sp_ops_time_sync_peer[2] | default('none') }}"
+      system_clock_offset_seconds: "{{ sp_ops_time_sync_offset }}"
+      activation: "Staging only. No source reload or clock adjustment."
+  vars:
+    sp_ops_time_sync_track: "{{ sp_ops_time_sync_tracking.stdout.split(',') }}"
+    sp_ops_time_sync_offset: >-
+      {{ sp_ops_time_sync_track[4] | default('unknown') }}
+    sp_ops_time_sync_selected: >-
+      {{ sp_ops_time_sync_sources.stdout_lines
+         | select('match', '^[^,]+,[*],') | list }}
+    sp_ops_time_sync_peer: >-
+      {{ (sp_ops_time_sync_selected | first | default('')).split(',') }}
+
+- name: Inspect the managed pending source file
+  ansible.builtin.stat:
+    path: /etc/chrony/sources.d/90-sp-ops.sources.pending
+    follow: false
+  register: sp_ops_time_sync_pending
+
+- name: Inspect the chrony source directory
+  ansible.builtin.stat:
+    path: /etc/chrony/sources.d
+    follow: false
+  register: sp_ops_time_sync_directory
+
+- name: Refuse unsafe pending source files
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_directory.stat.isdir | default(false)
+      - sp_ops_time_sync_directory.stat.uid == 0
+      - not sp_ops_time_sync_directory.stat.wgrp
+      - not sp_ops_time_sync_directory.stat.woth
+      - >-
+        not sp_ops_time_sync_pending.stat.exists
+        or (sp_ops_time_sync_pending.stat.isreg
+        and sp_ops_time_sync_pending.stat.uid == 0
+        and sp_ops_time_sync_pending.stat.nlink == 1
+        and not sp_ops_time_sync_pending.stat.wgrp
+        and not sp_ops_time_sync_pending.stat.woth)
+
+- name: Read the existing pending source file
+  ansible.builtin.slurp:
+    src: /etc/chrony/sources.d/90-sp-ops.sources.pending
+  register: sp_ops_time_sync_previous
+  when: sp_ops_time_sync_pending.stat.exists
+
+- name: Require only the managed block in an existing pending file
+  ansible.builtin.assert:
+    that:
+      - >-
+        sp_ops_time_sync_previous.content | b64decode is match(
+        '\A# BEGIN ANSIBLE MANAGED BLOCK\n(?:server [^\n]+\n)+'
+        ~ '# END ANSIBLE MANAGED BLOCK\n\Z')
+    fail_msg: Pending file contains unmanaged content. Review it before retry.
+  when: sp_ops_time_sync_pending.stat.exists
+
+- name: Stage the declared chrony sources for separate activation
+  ansible.builtin.blockinfile:
+    path: /etc/chrony/sources.d/90-sp-ops.sources.pending
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+    block: |
+      {% for server in sp_ops_ntp_servers %}
+      server {{ server }}
+      {% endfor %}

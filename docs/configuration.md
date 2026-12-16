@@ -50,7 +50,8 @@ The two names must match the selected directory. An optional
 The recognized keys are `base`, `admin_access`, `ssh_hardening`, `firewall`,
 `security_updates`, `time_sync`, `logging` and `docker`. Omitted capabilities
 are disabled. A policy may record an enabled capability for future use.
-Only `base` is available for [provisioning](base-provisioning.md).
+The available roles are [base provisioning](base-provisioning.md) and
+[time synchronization](time-synchronization.md).
 [Capability decision](adr/0004-capabilities.md)
 
 The connection settings accepted in this phase are `ansible_host`,
