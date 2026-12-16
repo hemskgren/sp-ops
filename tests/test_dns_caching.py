@@ -6,6 +6,9 @@ import time
 
 from test_validation import ROOT, write
 
+DNS_ANSIBLE_TIMEOUT_SECONDS = 40
+DNS_GETENT_TIMEOUT_SECONDS = 5
+
 
 def dns_fixture(tmp_path, retention, case="ok"):
     resolv = write(tmp_path / "resolv.conf", "nameserver 127.0.0.53\noptions edns0 trust-ad\n")
@@ -98,7 +101,7 @@ fi
         return subprocess.run(
             [ROOT / ".venv/bin/ansible-playbook", "-i", "localhost,", play, *options],
             cwd=tmp_path, env={**__import__("os").environ, "ANSIBLE_CONFIG": str(config)},
-            text=True, capture_output=True, timeout=40,
+            text=True, capture_output=True, timeout=DNS_ANSIBLE_TIMEOUT_SECONDS,
         )
 
     return run, dropin_dir, resolv, reload_count
@@ -171,7 +174,7 @@ def test_negative_getent_lookup_fails(tmp_path):
         [str(script), "ahostsv4", "missing.fixture.invalid"],
         text=True,
         capture_output=True,
-        timeout=5,
+        timeout=DNS_GETENT_TIMEOUT_SECONDS,
     )
     assert completed.returncode != 0
     assert completed.stdout == ""
