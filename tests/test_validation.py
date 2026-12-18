@@ -204,6 +204,8 @@ def test_target_is_exact(target):
     ({"docker": True}, "docker", "unavailable"),
     ({"docker": False}, "docker", "disabled"),
     ({}, "dns_caching", "disabled"),
+    ({}, "security_updates", "disabled"),
+    ({}, "logging", "disabled"),
     ({}, "missing", "Unknown, blank or duplicate"),
     ({}, "base,base", "Unknown, blank or duplicate"),
     ({}, "base,", "Unknown, blank or duplicate"),
@@ -226,6 +228,27 @@ def test_dns_cache_stale_retention_validation():
         invalid = {**values, "sp_ops_dns_stale_retention_seconds": retention}
         with pytest.raises(validation.InvalidConfiguration, match="0 through 3600"):
             validation.validate_policy(invalid, "lab", "example-a", "dns_caching")
+
+
+def test_security_updates_and_logging_are_independent():
+    values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
+              "sp_ops_installation": "example-a"}
+    for capability in ("security_updates", "logging"):
+        policy = {**values, "sp_ops_capabilities": {capability: True}}
+        assert validation.validate_policy(policy, "lab", "example-a", capability)
+        other = "logging" if capability == "security_updates" else "security_updates"
+        with pytest.raises(validation.InvalidConfiguration, match="disabled"):
+            validation.validate_policy(policy, "lab", "example-a", other)
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 256.0, "256", 2**43])
+def test_journal_limit_requires_positive_integer(limit):
+    values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
+              "sp_ops_installation": "example-a",
+              "sp_ops_capabilities": {"logging": True},
+              "sp_ops_journal_max_use_mb": limit}
+    with pytest.raises(validation.InvalidConfiguration, match="positive integer"):
+        validation.validate_policy(values, "lab", "example-a", "logging")
 
 
 @pytest.mark.parametrize("directive", [
