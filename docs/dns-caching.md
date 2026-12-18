@@ -2,9 +2,13 @@
 
 The `dns_caching` capability configures the existing `systemd-resolved`
 deployment on a prepared Ubuntu host. It adds only
-`/etc/systemd/resolved.conf.d/90-sp-ops.conf`. It does not install resolver
+`/etc/systemd/resolved.conf.d/zz-sp-ops.conf`. It does not install resolver
 software or write `/etc/resolv.conf`, DHCP settings, upstream DNS directives,
 existing interface DNS settings or split-DNS configuration.
+The managed filename sorts after Ubuntu's packaged `cache-no-negative.conf`.
+SP-OPS verifies the resulting effective policy and leaves distribution files
+untouched. An obsolete pre-release `90-sp-ops.conf` must be reviewed and
+removed before applying the current policy.
 
 Enable the capability explicitly in the private installation inventory:
 

@@ -24,6 +24,7 @@ def dns_fixture(tmp_path, retention, case="ok"):
     nsswitch = write(tmp_path / "nsswitch.conf", nsswitch_content)
     dropin_dir = tmp_path / "resolved.conf.d"
     dropin_dir.mkdir(mode=0o755)
+    write(dropin_dir / "cache-no-negative.conf", "[Resolve]\nCache=no-negative\n")
     reload_count = tmp_path / "reload-count"
     systemctl = write(tmp_path / "systemctl", f"""#!/bin/sh
 if [ "$1" = is-active ]; then
@@ -62,11 +63,9 @@ printf '%s\\n' '127.0.0.1 STREAM localhost'
 """)
     cat_config = write(tmp_path / "systemd-analyze", f"""#!/bin/sh
 test "$1" = cat-config && test "$2" = systemd/resolved.conf
-printf '%s\\n' 'Cache=yes'
+LC_ALL=C cat "{dropin_dir}"/*.conf
 if [ "{case}" = effective-failure ]; then
   printf '%s\\n' 'StaleRetentionSec=999'
-else
-  printf '%s\\n' 'StaleRetentionSec={retention}'
 fi
 """)
     for path in (systemctl, resolvectl, getent, cat_config):
@@ -128,21 +127,34 @@ def test_dns_cache_is_idempotent_and_stale_default_is_zero(tmp_path):
     assert preview.returncode == 0, preview.stdout + preview.stderr
     assert "changed=1" in preview.stdout
     assert not reload_count.exists()
-    assert not (dropin_dir / "90-sp-ops.conf").exists()
+    assert not (dropin_dir / "zz-sp-ops.conf").exists()
 
     apply = run()
     assert apply.returncode == 0, apply.stdout + apply.stderr
     assert "nss_verified" in apply.stdout
     assert "stale_retention_seconds" in apply.stdout
-    assert "Cache=yes" in (dropin_dir / "90-sp-ops.conf").read_text()
-    assert "StaleRetentionSec=0" in (dropin_dir / "90-sp-ops.conf").read_text()
+    assert "Cache=yes" in (dropin_dir / "zz-sp-ops.conf").read_text()
+    assert "StaleRetentionSec=0" in (dropin_dir / "zz-sp-ops.conf").read_text()
     assert resolv.read_text() == "nameserver 127.0.0.53\noptions edns0 trust-ad\n"
     assert reload_count.read_text() == "x"
+    assert not (dropin_dir / "90-sp-ops.conf").exists()
+    assert (dropin_dir / "cache-no-negative.conf").read_text() == "[Resolve]\nCache=no-negative\n"
 
     repeat = run()
     assert repeat.returncode == 0, repeat.stdout + repeat.stderr
     assert "changed=0" in repeat.stdout
     assert reload_count.read_text() == "x"
+
+
+def test_dns_cache_refuses_obsolete_dropin_before_writes(tmp_path):
+    run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 0)
+    obsolete = write(dropin_dir / "90-sp-ops.conf", "[Resolve]\nCache=yes\nStaleRetentionSec=0\n")
+    result = run()
+    assert result.returncode != 0
+    assert "obsolete pre-release 90-sp-ops.conf exists" in result.stdout
+    assert obsolete.exists()
+    assert not (dropin_dir / "zz-sp-ops.conf").exists()
+    assert not reload_count.exists()
 
 
 def test_dns_cache_accepts_nss_resolve_without_local_stub(tmp_path):
@@ -157,7 +169,7 @@ def test_dns_cache_does_not_mistake_resolver_comments_for_active_paths(tmp_path)
     result = run()
     assert result.returncode != 0
     assert "must use the 127.0.0.53 stub or nss-resolve" in result.stdout
-    assert not (dropin_dir / "90-sp-ops.conf").exists()
+    assert not (dropin_dir / "zz-sp-ops.conf").exists()
     assert not reload_count.exists()
 
 
@@ -165,13 +177,13 @@ def test_dns_cache_accepts_initial_bounded_stale_retention(tmp_path):
     run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30)
     apply = run()
     assert apply.returncode == 0, apply.stdout + apply.stderr
-    assert "StaleRetentionSec=30" in (dropin_dir / "90-sp-ops.conf").read_text()
+    assert "StaleRetentionSec=30" in (dropin_dir / "zz-sp-ops.conf").read_text()
     assert reload_count.read_text() == "x"
 
 
 def test_dns_cache_does_not_override_record_or_negative_ttl(tmp_path):
     _, dropin_dir, _, _ = dns_fixture(tmp_path, 30)
-    policy = dropin_dir / "90-sp-ops.conf"
+    policy = dropin_dir / "zz-sp-ops.conf"
     policy.write_text("[Resolve]\nCache=yes\nStaleRetentionSec=30\n")
     text = policy.read_text()
     assert "TTL" not in text
@@ -183,13 +195,13 @@ def test_dns_cache_reloads_or_restarts_and_rolls_back_on_failure(tmp_path):
     result = run()
     assert result.returncode != 0
     assert "restored and systemd-resolved was reloaded or" in result.stdout
-    assert not (dropin_dir / "90-sp-ops.conf").exists()
+    assert not (dropin_dir / "zz-sp-ops.conf").exists()
     assert reload_count.read_text() == "x"
 
 
 def test_dns_cache_verification_failure_restores_exact_previous(tmp_path):
     run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30, "effective-failure")
-    previous = dropin_dir / "90-sp-ops.conf"
+    previous = dropin_dir / "zz-sp-ops.conf"
     previous.write_text("[Resolve]\nCache=no\nStaleRetentionSec=5\n")
     result = run()
     assert result.returncode != 0
@@ -200,7 +212,7 @@ def test_dns_cache_verification_failure_restores_exact_previous(tmp_path):
 
 def test_dns_cache_rolls_back_if_effective_link_dns_changes(tmp_path):
     run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30, "status-drift")
-    previous = dropin_dir / "90-sp-ops.conf"
+    previous = dropin_dir / "zz-sp-ops.conf"
     previous.write_text("[Resolve]\nCache=no\nStaleRetentionSec=5\n")
     result = run()
     assert result.returncode != 0

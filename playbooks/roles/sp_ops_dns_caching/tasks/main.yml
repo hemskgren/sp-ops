@@ -65,6 +65,19 @@
   register: sp_ops_dns_caching_nss
   failed_when: sp_ops_dns_caching_nss.rc != 0
 
+- name: Inspect the obsolete pre-release SP-OPS drop-in
+  ansible.builtin.stat:
+    path: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+    follow: false
+  register: sp_ops_dns_caching_obsolete
+
+- name: Require only the current managed drop-in
+  ansible.builtin.assert:
+    that: not sp_ops_dns_caching_obsolete.stat.exists
+    fail_msg: >-
+      The obsolete pre-release 90-sp-ops.conf exists. Review and remove it
+      before applying the current cache policy.
+
 - name: Ensure the resolved configuration drop-in directory exists
   ansible.builtin.file:
     path: /etc/systemd/resolved.conf.d
@@ -75,18 +88,18 @@
 
 - name: Inspect the exact previous managed drop-in
   ansible.builtin.stat:
-    path: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+    path: /etc/systemd/resolved.conf.d/zz-sp-ops.conf
   register: sp_ops_dns_caching_previous_stat
 
 - name: Back up the exact previous managed drop-in
   ansible.builtin.slurp:
-    src: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+    src: /etc/systemd/resolved.conf.d/zz-sp-ops.conf
   register: sp_ops_dns_caching_previous
   when: sp_ops_dns_caching_previous_stat.stat.exists
 
 - name: Configure the existing systemd-resolved cache
   ansible.builtin.copy:
-    dest: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+    dest: /etc/systemd/resolved.conf.d/zz-sp-ops.conf
     owner: root
     group: root
     mode: "0644"
@@ -180,7 +193,7 @@
   rescue:
     - name: Restore the exact previous managed drop-in
       ansible.builtin.copy:
-        dest: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+        dest: /etc/systemd/resolved.conf.d/zz-sp-ops.conf
         owner: "{{ sp_ops_dns_caching_previous_stat.stat.uid }}"
         group: "{{ sp_ops_dns_caching_previous_stat.stat.gid }}"
         mode: "{{ sp_ops_dns_caching_previous_stat.stat.mode }}"
@@ -189,7 +202,7 @@
 
     - name: Remove the managed drop-in after a failed first application
       ansible.builtin.file:
-        path: /etc/systemd/resolved.conf.d/90-sp-ops.conf
+        path: /etc/systemd/resolved.conf.d/zz-sp-ops.conf
         state: absent
       when: not sp_ops_dns_caching_previous_stat.stat.exists
 
@@ -211,7 +224,7 @@
       application_resolver: "127.0.0.53"
       nss_verified: true
       stale_retention_seconds: "{{ sp_ops_dns_stale_retention_seconds }}"
-      cache_policy_file: "/etc/systemd/resolved.conf.d/90-sp-ops.conf"
+      cache_policy_file: "/etc/systemd/resolved.conf.d/zz-sp-ops.conf"
       resolver_statistics: >-
         {{
           sp_ops_dns_caching_statistics.stdout_lines
