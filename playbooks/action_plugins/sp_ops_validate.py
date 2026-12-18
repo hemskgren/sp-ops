@@ -29,11 +29,11 @@ CAPABILITIES = {
     "base": True,
     "admin_access": False,
     "ssh_hardening": False,
-    "firewall": False,
+    "firewall": True,
     "security_updates": True,
     "time_sync": True,
     "logging": True,
-    "docker": False,
+    "docker": True,
     "dns_caching": True,
 }
 IDENTITY_KEYS = {
@@ -41,6 +41,8 @@ IDENTITY_KEYS = {
     "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_policy",
     "sp_ops_ntp_servers", "sp_ops_ntp_pools",
     "sp_ops_dns_stale_retention_seconds", "sp_ops_journal_max_use_mb",
+    "sp_ops_docker_log_max_size_mb", "sp_ops_docker_log_max_files",
+    "sp_ops_firewall_allow_ssh_from_anywhere",
 }
 CONNECTION_KEYS = {"ansible_host", "ansible_connection", "ansible_port", "ansible_user"}
 ENV_KEYS = {"SP_OPS_LOCAL", "SP_OPS_DEFAULT_ENV", "SP_OPS_DEFAULT_INSTALLATION"}
@@ -261,6 +263,19 @@ def validate_policy(values, environment, installation, requested):
         journal_limit = values.get("sp_ops_journal_max_use_mb", 256)
         require(type(journal_limit) is int and 1 <= journal_limit <= 2**43 - 1,
                 "sp_ops_journal_max_use_mb must be a positive integer in MiB within systemd's byte range.")
+    if "docker" in selected:
+        require(enabled.get("firewall", False),
+                "Enable and independently apply the firewall capability before Docker.")
+    if {"firewall", "docker"} & set(selected):
+        require(values.get("sp_ops_firewall_allow_ssh_from_anywhere") is True,
+                "Explicitly approve all-source SSH ingress with sp_ops_firewall_allow_ssh_from_anywhere: true; "
+                "otherwise do not select firewall or Docker.")
+    if "docker" in selected:
+        for key, default in (("sp_ops_docker_log_max_size_mb", 20),
+                             ("sp_ops_docker_log_max_files", 5)):
+            limit = values.get(key, default)
+            require(type(limit) is int and 1 <= limit <= 2**31 - 1,
+                    f"{key} must be a positive integer.")
     ntp_policy = values.get("sp_ops_ntp_policy", "preserve")
     require(ntp_policy in ("preserve", "provider", "explicit"),
             "sp_ops_ntp_policy must be preserve, provider or explicit.")
@@ -844,6 +859,8 @@ class ActionModule(ActionBase):
             if provision:
                 result["selection"].update(
                     capabilities=[capability], mode="check" if self._task.check_mode else "apply",
+                    management_ssh_port=destinations[0]["port"],
+                    firewall_allow_ssh_from_anywhere=hosts[target].get("sp_ops_firewall_allow_ssh_from_anywhere", False),
                 )
                 if capability == "base":
                     result["selection"]["intended_change"] = (
@@ -861,6 +878,16 @@ class ActionModule(ActionBase):
                         ntp_servers=hosts[target].get("sp_ops_ntp_servers", []),
                         ntp_pools=hosts[target].get("sp_ops_ntp_pools", []),
                         time_action=time_action,
+                    )
+                elif capability == "firewall":
+                    result["selection"].update(
+                        intended_change="Configure dual-stack UFW host and Docker ingress protection.",
+                    )
+                elif capability == "docker":
+                    result["selection"].update(
+                        intended_change="Install approved Docker packages and configure local-only administration.",
+                        docker_log_max_size_mb=hosts[target].get("sp_ops_docker_log_max_size_mb", 20),
+                        docker_log_max_files=hosts[target].get("sp_ops_docker_log_max_files", 5),
                     )
                 elif capability == "security_updates":
                     result["selection"]["intended_change"] = (

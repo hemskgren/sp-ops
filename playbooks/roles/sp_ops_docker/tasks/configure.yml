@@ -1,0 +1,148 @@
+---
+- name: Ensure the Docker configuration directory exists
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure the Docker service drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure local-only Docker with bounded container logs
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ sp_ops_docker_daemon_policy | to_nice_json }}\n"
+    validate: /usr/bin/dockerd --validate --config-file %s
+  register: sp_ops_docker_configuration
+
+- name: Require the host firewall before Docker service startup
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/docker.service.d/10-sp-ops-firewall.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Requires=ufw.service
+      After=ufw.service
+
+      [Service]
+      ExecStartPre=/usr/sbin/iptables -C DOCKER-USER -j DROP
+      ExecStartPre=/usr/sbin/ip6tables -C DOCKER-USER -j DROP
+  register: sp_ops_docker_firewall_order
+
+- name: Enable the native container runtime service
+  ansible.builtin.systemd_service:
+    name: containerd.service
+    enabled: true
+    state: >-
+      {{ 'restarted' if sp_ops_docker_service_before.rc == 0
+         and sp_ops_docker_packages.changed | default(false) else 'started' }}
+  when: not ansible_check_mode
+
+- name: Start Docker with the validated configuration
+  ansible.builtin.systemd_service:
+    name: docker.service
+    enabled: true
+    daemon_reload: "{{ sp_ops_docker_firewall_order.changed }}"
+    state: >-
+      {{ 'restarted' if sp_ops_docker_service_before.rc == 0
+         and (sp_ops_docker_configuration.changed
+              or sp_ops_docker_firewall_order.changed
+              or sp_ops_docker_packages.changed | default(false))
+         else 'started' }}
+  when: not ansible_check_mode
+
+- name: Verify the installed Docker package version set
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, --show,
+           "--showformat=${db:Status-Status} ${Version}", "{{ item.key }}"]
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_verified_package
+  failed_when: >-
+    sp_ops_docker_verified_package.rc != 0
+    or sp_ops_docker_verified_package.stdout != 'installed ' ~ item.value
+  loop: "{{ sp_ops_docker_versions | dict2items }}"
+  when: not ansible_check_mode
+
+- name: Verify Docker only listens through its local Unix socket
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, show, docker.socket, -p, Listen]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_socket
+  failed_when: >-
+    sp_ops_docker_socket.rc != 0
+    or sp_ops_docker_socket.stdout not in
+       ['Listen=/run/docker.sock (Stream)',
+        'Listen=/var/run/docker.sock (Stream)']
+  when: not ansible_check_mode
+
+- name: Check for Docker daemon TCP listeners
+  ansible.builtin.command:
+    argv: [/usr/bin/ss, -Hltnp]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_tcp
+  failed_when: "'dockerd' in sp_ops_docker_tcp.stdout"
+  when: not ansible_check_mode
+
+- name: Check Docker group membership
+  ansible.builtin.command:
+    argv: [/usr/bin/getent, group, docker]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_group
+  failed_when: >-
+    sp_ops_docker_group.rc != 0
+    or sp_ops_docker_group.stdout.split(':')[-1] != ''
+  when: not ansible_check_mode
+
+- name: Verify the administrative user has no Docker group grant
+  ansible.builtin.command:
+    argv: [/usr/bin/id, -Gn]
+  become: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_user_groups
+  failed_when: "'docker' in sp_ops_docker_user_groups.stdout.split()"
+  when: not ansible_check_mode
+
+- name: Verify Docker daemon and selected default log driver
+  ansible.builtin.command:
+    argv: [/usr/bin/docker, --host, unix:///var/run/docker.sock,
+           info, --format, "{{ '{{.LoggingDriver}}' }}"]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_log_driver
+  failed_when: >-
+    sp_ops_docker_log_driver.rc != 0
+    or sp_ops_docker_log_driver.stdout != 'local'
+  when: not ansible_check_mode
+
+- name: Verify Docker Compose plugin
+  ansible.builtin.command:
+    argv: [/usr/bin/docker, compose, version]
+  check_mode: false
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Verify Docker forwarding protection in the actual running rules
+  ansible.builtin.include_role:
+    name: sp_ops_firewall
+    tasks_from: verify.yml
+  vars:
+    sp_ops_firewall_require_docker_jump: true
+  when: not ansible_check_mode

@@ -5,6 +5,8 @@ import shutil
 import subprocess
 
 import pytest
+import yaml
+from ansible.template import Templar, trust_as_template
 
 from test_preflight import ansible_plugins, run_with_become_prompt, ssh_service  # noqa: F401
 from test_validation import ROOT, playbook_env, synthetic_installation, write
@@ -17,7 +19,8 @@ MAKE = ["make", "provision", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-0
     (["TARGET="], {}, "explicit ENV, INSTALLATION"),
     (["CAPABILITIES="], {"base": True}, "explicit ENV, INSTALLATION"),
     (["CAPABILITIES=missing"], {}, "Unknown, blank or duplicate"),
-    (["CAPABILITIES=docker"], {"docker": True}, "unavailable"),
+    (["CAPABILITIES=admin_access"], {"admin_access": True}, "unavailable"),
+    (["CAPABILITIES=docker"], {"docker": True}, "firewall capability"),
     ([], {}, "disabled in this installation"),
     (["TARGET=all"], {"base": True}, "Broad, empty and implicit targets"),
     (["TARGET=managed_hosts"], {"base": True}, "exact alias"),
@@ -39,6 +42,18 @@ def enable(inventory, policy):
     config = inventory / "group_vars/all.yml"
     with config.open("a") as stream:
         stream.write(f"sp_ops_capabilities: {str(policy).lower()}\n")
+
+
+def test_docker_version_and_logging_policy_renders(ansible_plugins):
+    role = ROOT / "playbooks/roles/sp_ops_docker/vars/main.yml"
+    policy = yaml.safe_load(role.read_text())
+    templar = Templar(variables={**policy, "sp_ops_docker_log_max_size_mb": 20,
+                                 "sp_ops_docker_log_max_files": 5})
+    specs = templar.template(trust_as_template(policy["sp_ops_docker_package_specs"]))
+    assert specs == [f"{name}={version}" for name, version in policy["sp_ops_docker_versions"].items()]
+    options = policy["sp_ops_docker_daemon_policy"]["log-opts"]
+    assert templar.template(trust_as_template(options["max-size"])) == "20m"
+    assert templar.template(trust_as_template(options["max-file"])) == "5"
 
 
 @pytest.mark.parametrize("case", [

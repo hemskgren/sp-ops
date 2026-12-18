@@ -1,0 +1,52 @@
+---
+- name: Verify UFW host policy and enabled startup
+  ansible.builtin.command:
+    argv: [/usr/sbin/ufw, status, verbose]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_firewall_effective
+  failed_when: >-
+    sp_ops_firewall_effective.rc != 0
+    or 'Status: active' not in sp_ops_firewall_effective.stdout
+    or 'deny (incoming), allow (outgoing), deny (routed)'
+       not in sp_ops_firewall_effective.stdout
+
+- name: Verify UFW startup is enabled
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-enabled, ufw.service]
+  check_mode: false
+  changed_when: false
+
+- name: Verify native SSH acceptance in each firewall family
+  ansible.builtin.command:
+    argv: ["{{ item.binary }}", -C, "{{ item.user_chain }}", -p, tcp,
+           --dport, "{{ sp_ops_management_ssh_port }}", -j, ACCEPT]
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_firewall_families }}"
+
+- name: Verify exact Docker user-chain policy in both IP families
+  ansible.builtin.command:
+    argv: ["{{ item.binary }}", -S, DOCKER-USER]
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_firewall_families }}"
+  register: sp_ops_firewall_chain_effective
+  failed_when: >-
+    sp_ops_firewall_chain_effective.rc != 0
+    or sp_ops_firewall_chain_effective.stdout_lines not in
+       [sp_ops_firewall_chain,
+        sp_ops_firewall_chain + ['-A DOCKER-USER -j RETURN']]
+
+- name: Verify Docker evaluates the guard before forwarding
+  ansible.builtin.command:
+    argv: ["{{ item.binary }}", -S, FORWARD]
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_firewall_families }}"
+  register: sp_ops_firewall_forward
+  failed_when: >-
+    sp_ops_firewall_forward.rc != 0
+    or (sp_ops_firewall_forward.stdout_lines | select('match', '^-A FORWARD ')
+        | first | default('')) != '-A FORWARD -j DOCKER-USER'
+  when: sp_ops_firewall_require_docker_jump | default(false)

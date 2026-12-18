@@ -52,7 +52,8 @@ The recognized keys are `base`, `admin_access`, `ssh_hardening`, `firewall`,
 are disabled. A policy may record an enabled capability for future use.
 The available roles are [base provisioning](base-provisioning.md),
 [time synchronization](time-synchronization.md) and
-[DNS caching](dns-caching.md), [security updates and host logging](updates-logging.md).
+[DNS caching](dns-caching.md), [security updates and host logging](updates-logging.md),
+and [host firewall and Docker](docker-firewall.md).
 [Capability decision](adr/0004-capabilities.md)
 
 The connection settings accepted in this phase are `ansible_host`,

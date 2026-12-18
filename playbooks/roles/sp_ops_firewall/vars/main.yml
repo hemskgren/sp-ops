@@ -1,0 +1,14 @@
+---
+sp_ops_firewall_families:
+  - binary: /usr/sbin/iptables
+    rules: /etc/ufw/before.rules
+    user_chain: ufw-user-input
+  - binary: /usr/sbin/ip6tables
+    rules: /etc/ufw/before6.rules
+    user_chain: ufw6-user-input
+sp_ops_firewall_chain:
+  - -N DOCKER-USER
+  - -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+  - -A DOCKER-USER -i docker0 -j RETURN
+  - -A DOCKER-USER -i br-+ -j RETURN
+  - -A DOCKER-USER -j DROP
