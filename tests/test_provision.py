@@ -64,6 +64,39 @@ def test_ufw_status_checks_routed_policy(ansible_plugins, routed, rejected):
     assert templar.evaluate_conditional(trust_as_template(tasks[0]["failed_when"])) is rejected
 
 
+@pytest.mark.parametrize("prefix", ["ufw", "ufw6"])
+def test_ufw_retry_accepts_only_owned_rollback_state(ansible_plugins, prefix):
+    import base64
+
+    directory = ROOT / "playbooks/roles/sp_ops_firewall"
+    policy = yaml.safe_load((directory / "vars/main.yml").read_text())
+    task = next(t for t in yaml.safe_load((directory / "tasks/configure.yml").read_text())
+                if t["name"] == "Refuse existing kernel rules on an inactive firewall")
+    chains = ["after-forward", "after-input", "after-logging-forward", "after-logging-input",
+              "after-logging-output", "after-output", "before-forward", "before-input",
+              "before-logging-forward", "before-logging-input", "before-logging-output", "before-output",
+              "reject-forward", "reject-input", "reject-output", "track-forward", "track-input", "track-output"]
+    lines = ["*filter", ":INPUT ACCEPT [7:8]", ":FORWARD ACCEPT [0:0]", ":OUTPUT ACCEPT [9:10]",
+             ":DOCKER-USER - [0:0]"]
+    lines += [f":{prefix}-{chain} - [0:0]" for chain in chains]
+    for direction in ("INPUT", "FORWARD", "OUTPUT"):
+        for stage in ("before-logging", "before", "after", "after-logging", "reject", "track"):
+            lines.append(f"-A {direction} -j {prefix}-{stage}-{direction.lower()}")
+    lines += ["-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+              "-A DOCKER-USER -i docker0 -j RETURN", "-A DOCKER-USER -i br-+ -j RETURN",
+              "-A DOCKER-USER -j DROP", "COMMIT"]
+    for marker, extra, accepted in [(True, [], True), (False, [], False),
+                                    (True, ["-A INPUT -j ACCEPT"], False)]:
+        variables = {**policy, **task["vars"], "index": 0,
+                     "item": {"stdout_lines": lines[:-1] + extra + lines[-1:],
+                              "item": {"user_chain": prefix + "-user-input"}},
+                     "sp_ops_firewall_before": {"results": [{"content": base64.b64encode(
+                         b"# BEGIN SP-OPS Docker ingress" if marker else b"other").decode()}]}}
+        variables = {k: trust_as_template(v) if isinstance(v, str) else v for k, v in variables.items()}
+        templar = Templar(variables=variables)
+        assert templar.evaluate_conditional(trust_as_template(task["ansible.builtin.assert"]["that"])) is accepted
+
+
 @pytest.mark.parametrize("case", [
     "base-apply", "base-interactive", "base-root", "base-plan-reject", "base-route-drift", "base-no-python",
 ])

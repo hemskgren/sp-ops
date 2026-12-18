@@ -211,7 +211,7 @@
         | select('match', '^Remv ') | list | length == 0
       - >-
         (sp_ops_docker_simulation.stdout
-        | regex_findall('(?m)^Inst (\\S+) \\[')
+        | regex_findall('(?m)^Inst ([^ ]+) [^ (]')
         | difference(sp_ops_docker_versions.keys() | list) | length) == 0
     fail_msg: Review unexpected Docker package changes before continuing.
   when: not sp_ops_docker_simulation.skipped | default(false)

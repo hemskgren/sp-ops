@@ -12,3 +12,13 @@ sp_ops_firewall_chain:
   - -A DOCKER-USER -i docker0 -j RETURN
   - -A DOCKER-USER -i br-+ -j RETURN
   - -A DOCKER-USER -j DROP
+sp_ops_firewall_rollback_stages:
+  - before-logging
+  - before
+  - after
+  - after-logging
+  - reject
+  - track
+sp_ops_firewall_rollback_chains: >-
+  {{ sp_ops_firewall_rollback_stages | product(['forward', 'input', 'output'])
+     | map('join', '-') | list }}

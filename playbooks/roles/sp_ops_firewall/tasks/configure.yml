@@ -62,16 +62,42 @@
 - name: Refuse existing kernel rules on an inactive firewall
   ansible.builtin.assert:
     that: >-
-      item.stdout_lines
-      | select('match',
-        '^-A |^:(?!INPUT |OUTPUT |FORWARD |PREROUTING |POSTROUTING )'
-        ~ '|^:\\w+ (DROP|REJECT)')
-      | list | length == 0
+      (item.stdout_lines
+       | select('match',
+         '^-A |^:(?!INPUT |OUTPUT |FORWARD |PREROUTING |POSTROUTING )'
+         ~ '|^:[A-Za-z0-9_-]+ (DROP|REJECT)') | list | length == 0)
+      or ('# BEGIN SP-OPS Docker ingress' in
+          (sp_ops_firewall_before.results[index].content | b64decode)
+          and normalized_rules == rollback_rules.splitlines())
     fail_msg: Existing firewall rules require separate adoption approval.
   loop: "{{ sp_ops_firewall_kernel_rules.results }}"
   when: not item.skipped | default(false)
   loop_control:
     label: "{{ item.item.binary }}"
+    index_var: index
+  vars:
+    prefix: "{{ item.item.user_chain.split('-')[0] }}"
+    normalized_rules: >-
+      {{ item.stdout_lines | reject('match', '^#')
+         | map('regex_replace', '[0-9]+:[0-9]+]$', '0:0]') | list }}
+    rollback_rules: |
+      *filter
+      :INPUT ACCEPT [0:0]
+      :FORWARD ACCEPT [0:0]
+      :OUTPUT ACCEPT [0:0]
+      :DOCKER-USER - [0:0]
+      {% for chain in sp_ops_firewall_rollback_chains | sort %}
+      :{{ prefix }}-{{ chain }} - [0:0]
+      {% endfor %}
+      {% for direction in ['INPUT', 'FORWARD', 'OUTPUT'] %}
+      {% for stage in sp_ops_firewall_rollback_stages %}
+      -A {{ direction }} -j {{ prefix }}-{{ stage }}-{{ direction | lower }}
+      {% endfor %}
+      {% endfor %}
+      {% for rule in sp_ops_firewall_chain[1:] %}
+      {{ rule }}
+      {% endfor %}
+      COMMIT
 
 - name: Stage Docker user-chain ingress guard for both IP families
   ansible.builtin.blockinfile:

@@ -25,7 +25,7 @@
   ansible.builtin.assert:
     that: >-
       sp_ops_firewall_simulation.stdout_lines
-      | select('match', '^Remv |^Inst \\S+ \\[') | list | length == 0
+      | select('match', '^Remv |^Inst [^ ]+ [^ (]') | list | length == 0
     fail_msg: Review the proposed UFW package changes before proceeding.
   when: sp_ops_firewall_package.stdout != 'installed'
 
