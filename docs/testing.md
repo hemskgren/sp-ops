@@ -58,9 +58,10 @@ packages. The qualified tools include Ansible Core 2.22.1, Ansible Lint
 26.11.1, yamllint 1.38.0, pytest 9.2.0 and PyYAML 6.0.5. No external
 collection or managed host was exercised.
 
-The tools emitted upstream deprecation notices for DSA and the `oneline`
-and `tree` callbacks. Ansible Lint reported no rule violations. Recheck
-these notices when upgrading Core or its dependencies.
+Ansible Core 2.22.1 imports deprecated DSA classes from cryptography 51.0.1
+during SSH agent module initialization. The SP-OPS SSH baseline requires
+Ed25519. Keep the warning visible and reassess it during dependency
+qualification. The tools also reported deprecated `oneline` and `tree` callbacks.
 
 ## Dependency changes
 
