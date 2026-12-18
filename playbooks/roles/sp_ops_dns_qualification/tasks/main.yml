@@ -320,8 +320,9 @@
         not in sp_ops_dns_qualification_link_status.stdout
         or ('~' ~ sp_ops_dns_qualification_domain)
         not in sp_ops_dns_qualification_link_status.stdout
-        or 'DefaultRoute setting: no'
-        not in sp_ops_dns_qualification_link_status.stdout
+        or (sp_ops_dns_qualification_link_status.stdout_lines | map('trim')
+        | intersect(['DefaultRoute setting: no', 'Default Route: no'])
+        | length == 0)
 
     - name: Create the fixture mode file
       ansible.builtin.copy:

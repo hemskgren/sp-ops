@@ -10,6 +10,10 @@ import sys
 import time
 
 import pytest
+import yaml
+from ansible.template import Templar, trust_as_template
+
+from test_preflight import ansible_plugins  # noqa: F401
 
 from test_validation import ROOT
 from playbooks.action_plugins import sp_ops_validate as validation
@@ -242,6 +246,59 @@ def test_fixture_commands_have_a_bounded_timeout(monkeypatch):
     assert observed["timeout"] == 15
 
 
+@pytest.mark.parametrize(("default_route", "fails"), [
+    ("DefaultRoute setting: no", False),
+    ("Default Route: no", False),
+    ("DefaultRoute setting: yes", True),
+    ("Default Route: yes", True),
+    ("Default Route: nope", True),
+    ("", True),
+])
+def test_test_link_accepts_both_default_route_formats(ansible_plugins, default_route, fails):
+    tasks = yaml.safe_load(
+        (ROOT / "playbooks/roles/sp_ops_dns_qualification/tasks/main.yml").read_text()
+    )
+    task = next(item for block in tasks for item in block.get("block", [])
+                if item["name"] == "Verify the test link DNS and route-only domain")
+    output = "DNS Servers: 192.0.2.53\n DNS Domain: ~test.invalid\n " + default_route
+    variables = {
+        "sp_ops_dns_qualification_net": {"namespace_address": "192.0.2.53"},
+        "sp_ops_dns_qualification_domain": "test.invalid",
+        "sp_ops_dns_qualification_link_status": {
+            "stdout": output, "stdout_lines": output.splitlines(),
+        },
+    }
+    assert Templar(variables=variables).evaluate_conditional(
+        trust_as_template(task["failed_when"])
+    ) is fails
+
+
+def network_snapshot(lifetime=100, *, address="192.0.2.21", gateway="192.0.2.1",
+                     dns="192.0.2.53"):
+    return {
+        "addresses": json.dumps([{"ifname": "eth0", "addr_info": [{
+            "local": address, "preferred_life_time": lifetime, "valid_life_time": lifetime,
+        }]}]),
+        "routes": json.dumps([{"dst": "default", "gateway": gateway, "expires": lifetime}]),
+        "resolved": dns,
+    }
+
+
+@pytest.mark.parametrize("change", ["address", "gateway", "dns", "permanent"])
+def test_static_network_comparison_preserves_actual_drift(change):
+    before = network_snapshot()
+    after = network_snapshot(99, **{
+        "address": {"address": "192.0.2.22"},
+        "gateway": {"gateway": "192.0.2.2"},
+        "dns": {"dns": "192.0.2.54"},
+        "permanent": {},
+    }[change])
+    if change == "permanent":
+        after = network_snapshot(4294967295)
+    assert fixture.static_network_state(before) == fixture.static_network_state(network_snapshot(99))
+    assert fixture.static_network_state(before) != fixture.static_network_state(after)
+
+
 def test_cleanup_targets_only_temporary_resolver_and_network_state(tmp_path, monkeypatch):
     work = tmp_path / "qualification"
     work.mkdir()
@@ -253,7 +310,7 @@ def test_cleanup_targets_only_temporary_resolver_and_network_state(tmp_path, mon
     )
     (work / "resolved-conf-dir-created").touch()
     (work / "resolved-overlay-applied").write_text("applied")
-    (work / "snapshot.json").write_text(json.dumps({"state": "same"}))
+    (work / "snapshot.json").write_text(json.dumps(network_snapshot()))
     monkeypatch.setattr(fixture, "ROOT", work)
     monkeypatch.setattr(fixture, "COUNTERS", work / "counters.json")
     monkeypatch.setattr(fixture, "MODE", work / "mode")
@@ -290,7 +347,7 @@ def test_cleanup_targets_only_temporary_resolver_and_network_state(tmp_path, mon
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(fixture, "run", fake_run)
-    monkeypatch.setattr(fixture, "snapshot", lambda: {"state": "same"})
+    monkeypatch.setattr(fixture, "snapshot", lambda: network_snapshot(99))
     assert fixture.cleanup(keep=True) == 0
     assert state == {
         "link": False, "namespace": False, "fixture": False, "watchdog": False

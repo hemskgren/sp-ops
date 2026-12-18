@@ -157,6 +157,28 @@ def snapshot():
     return state
 
 
+def static_network_state(state):
+    # Keep raw snapshots for diagnosis. Ignore only changing countdowns,
+    # retaining permanent lifetimes and the presence of expiry attributes.
+    result = state.copy()
+    if "addresses" in state:
+        addresses = json.loads(state["addresses"])
+        for link in addresses:
+            for address in link.get("addr_info", []):
+                for key in ("valid_life_time", "preferred_life_time"):
+                    value = address.get(key)
+                    if type(value) is int and 0 <= value < 4294967295:
+                        address[key] = "finite"
+        result["addresses"] = addresses
+    if "routes" in state:
+        routes = json.loads(state["routes"])
+        for route in routes:
+            if type(route.get("expires")) is int and route["expires"] >= 0:
+                route["expires"] = "finite"
+        result["routes"] = routes
+    return result
+
+
 def cleanup(keep=False):
     errors = []
 
@@ -247,7 +269,7 @@ def cleanup(keep=False):
             if before is None:
                 raise RuntimeError("Missing state snapshot")
             after = snapshot()
-            if before != after:
+            if static_network_state(before) != static_network_state(after):
                 errors.append("existing-network-or-resolver-state-drift")
         except (OSError, RuntimeError, json.JSONDecodeError):
             errors.append("verify-existing-state")
