@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import NamedTuple
 
@@ -33,11 +34,13 @@ CAPABILITIES = {
     "time_sync": True,
     "logging": False,
     "docker": False,
+    "dns_caching": True,
 }
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
     "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_policy",
     "sp_ops_ntp_servers", "sp_ops_ntp_pools",
+    "sp_ops_dns_stale_retention_seconds",
 }
 CONNECTION_KEYS = {"ansible_host", "ansible_connection", "ansible_port", "ansible_user"}
 ENV_KEYS = {"SP_OPS_LOCAL", "SP_OPS_DEFAULT_ENV", "SP_OPS_DEFAULT_INSTALLATION"}
@@ -250,6 +253,10 @@ def validate_policy(values, environment, installation, requested):
     for name in selected:
         require(enabled.get(name, False), f"Capability {name} is disabled in this installation.")
         require(CAPABILITIES[name], f"Capability {name} is unavailable in this version of SP-OPS.")
+    if "dns_caching" in selected:
+        retention = values.get("sp_ops_dns_stale_retention_seconds", 0)
+        require(type(retention) is int and 0 <= retention <= 3600,
+                "sp_ops_dns_stale_retention_seconds must be an integer from 0 through 3600.")
     ntp_policy = values.get("sp_ops_ntp_policy", "preserve")
     require(ntp_policy in ("preserve", "provider", "explicit"),
             "sp_ops_ntp_policy must be preserve, provider or explicit.")
@@ -720,8 +727,12 @@ def run_preflight(loader, snapshot, host, route, destination, pins, *, become_pa
 
 def provision_snapshot():
     directory = os.environ.get("SP_OPS_RUN_DIR")
-    require(os.environ.get("SP_OPS_OPERATION") == "provision" and directory,
-            "Provisioning requires the SP-OPS launcher. Use make provision or the documented native command.")
+    require(
+        os.environ.get("SP_OPS_OPERATION") in {"provision", "qualify_dns"}
+        and directory,
+        "Provisioning requires the SP-OPS launcher. Use make provision or "
+        "make qualify-dns.",
+    )
     return read_directory(Path(directory)) / "provision"
 
 
@@ -736,6 +747,13 @@ class ActionModule(ActionBase):
         args = self._task.args
         try:
             provision = args.get("provision", False)
+            dns_qualification = args.get("dns_qualification", False)
+            require(type(dns_qualification) is bool,
+                    "dns_qualification must be a YAML boolean.")
+            require(not dns_qualification or provision,
+                    "DNS qualification requires the guarded provisioning path.")
+            require(not dns_qualification or not self._task.check_mode,
+                    "DNS qualification does not support check mode.")
             environment = args.get("environment", os.environ.get("SP_OPS_ENV", ""))
             installation = args.get("installation", os.environ.get("SP_OPS_INSTALLATION", ""))
             requested = args.get("capabilities", os.environ.get("SP_OPS_CAPABILITIES", ""))
@@ -775,7 +793,17 @@ class ActionModule(ActionBase):
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
                         capability = requested.strip()
-                        require(capability in {"base", "time_sync"}, "Select one capability: base or time_sync.")
+                        require(capability in {"base", "time_sync", "dns_caching"},
+                                "Select one capability: base, time_sync or dns_caching.")
+                        if dns_qualification:
+                            require(capability == "dns_caching",
+                                    "DNS qualification requires CAPABILITIES=dns_caching.")
+                            require(
+                                hosts[target].get(
+                                    "sp_ops_dns_stale_retention_seconds", 0
+                                ) == 0,
+                                "DNS qualification requires persistent stale retention to be zero.",
+                            )
                         if capability == "time_sync":
                             ntp_policy = hosts[target].get("sp_ops_ntp_policy", "preserve")
                             time_action = time_action or ("stage" if ntp_policy == "explicit" else "verify")
@@ -812,9 +840,12 @@ class ActionModule(ActionBase):
             if provision:
                 result["selection"].update(
                     capabilities=[capability], mode="check" if self._task.check_mode else "apply",
-                    intended_change="Install the acl package if it is missing, using existing APT metadata.",
                 )
-                if capability == "time_sync":
+                if capability == "base":
+                    result["selection"]["intended_change"] = (
+                        "Install the acl package if it is missing, using existing APT metadata."
+                    )
+                elif capability == "time_sync":
                     intent = {
                         "stage": "Stage approved Chrony sources without reloading.",
                         "activate": "Activate staged sources on an isolated, synchronized Chrony daemon.",
@@ -827,6 +858,21 @@ class ActionModule(ActionBase):
                         ntp_pools=hosts[target].get("sp_ops_ntp_pools", []),
                         time_action=time_action,
                     )
+                elif capability == "dns_caching":
+                    result["selection"].update(
+                        intended_change=(
+                            "Configure the existing systemd-resolved cache and retain "
+                            "existing upstream, per-link and split-DNS settings."
+                        ),
+                        dns_stale_retention_seconds=hosts[target].get(
+                            "sp_ops_dns_stale_retention_seconds", 0
+                        ),
+                    )
+                    if dns_qualification:
+                        result["selection"].update(
+                            dns_qualification=True,
+                            dns_qualification_id=uuid.uuid4().hex[:8],
+                        )
             if report is not None:
                 result["selection"]["preflight"] = report
                 if report["prerequisite_errors"]:

@@ -106,7 +106,7 @@ def resolve_destinations(hosts, effective):
     assert list(hosts) == ["node-01"]
     assert effective["node-01"].destination == "127.0.0.1"
     assert effective["node-01"].port == {port}
-    if {case!r} == "base-route-drift" and Path({str(tmp_path / "simulated")!r}).exists():
+    if {case!r} in {{"base-route-drift", "base-transfer-drift"}} and Path({str(tmp_path / "simulated")!r}).exists():
         return []
     return [{{"host": "node-01", "destination": "127.0.0.1", "port": {port}, "addresses": ["127.0.0.1"]}}]
 """)
@@ -130,3 +130,67 @@ fi
     tasks = checkout / "playbooks/roles/sp_ops_base/tasks/main.yml"
     tasks.write_text(tasks.read_text().replace("/usr/bin/dpkg-query", str(query)).replace("/usr/bin/apt-get", str(apt)))
     return checkout
+
+@pytest.mark.parametrize("case", [
+    "base-transfer", "base-transfer-interactive", "base-transfer-interrupt", "base-transfer-drift",
+])
+def test_guarded_copy_and_template(ssh_service, tmp_path, case):
+    route, public, _ = ssh_service
+    external = tmp_path / "external"
+    inventory = synthetic_installation(external, hosts={
+        "node-01": {"ansible_host": "127.0.0.1", "ansible_port": route.port, "ansible_user": route.user},
+    })
+    enable(inventory, {"base": True})
+    (inventory.parent / "ssh").mkdir(mode=0o700)
+    write(inventory.parent / "ssh/known_hosts", f"[127.0.0.1]:{route.port} {public}")
+    checkout = role_fixture(tmp_path, route.port, case)
+    destination = tmp_path / "copied.conf"
+    rendered = tmp_path / "rendered.conf"
+    template = write(tmp_path / "fixture.j2", "value={{ 6 * 7 }}\n")
+    tasks = checkout / "playbooks/roles/sp_ops_base/tasks/main.yml"
+    tasks.write_text(f"""---
+- name: Copy a fixture
+  ansible.builtin.copy:
+    content: "fixture data"
+    dest: "{destination}"
+    mode: "0600"
+  vars:
+    ansible_remote_tmp: "{tmp_path / 'remote-tmp'}"
+
+- name: Install a rendered fixture
+  ansible.builtin.template:
+    src: "{template}"
+    dest: "{rendered}"
+    mode: "0600"
+  vars:
+    ansible_remote_tmp: "{tmp_path / 'remote-tmp'}"
+""")
+    env = playbook_env(tmp_path, external, "node-01")
+
+    def run(*options):
+        return subprocess.run(MAKE + list(options), cwd=checkout, env=env,
+                              text=True, capture_output=True, timeout=60)
+
+    if case == "base-transfer-interactive":
+        status, output = run_with_become_prompt(checkout, MAKE + ["ASK_BECOME_PASS=1"], env)
+        assert status == 0, output
+    else:
+        preview = run("CHECK=1")
+        assert preview.returncode == 0, preview.stdout + preview.stderr
+        assert not destination.exists() and not rendered.exists()
+        assert not (tmp_path / "transferred").exists()
+        applied = run()
+        if case in {"base-transfer-interrupt", "base-transfer-drift"}:
+            assert applied.returncode != 0, applied.stdout + applied.stderr
+            if case == "base-transfer-drift":
+                assert "destination changed after inspection" in applied.stdout
+            assert not destination.exists() and not rendered.exists()
+            assert (tmp_path / "transferred").is_file()
+            return
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        repeat = run()
+        assert repeat.returncode == 0 and "changed=0" in repeat.stdout, repeat.stdout + repeat.stderr
+    assert destination.read_text() == "fixture data"
+    assert rendered.read_text() == "value=42\n"
+    assert destination.stat().st_mode & 0o777 == rendered.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "transferred").is_file()

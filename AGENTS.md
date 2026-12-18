@@ -23,6 +23,23 @@ changes. Keep all work inside this project unless separately authorized.
   opening issues or pull requests, creating milestones, releases and changing
   repository settings. Keep proposed backlog material outside the checkout.
 
+## Development principles
+
+- Prefer stable, maintained components and standard Ansible modules. Reuse
+  existing solutions and implement the smallest useful capability.
+- Before implementing a new capability, present its scope, existing solutions,
+  acceptance criteria and significant design decisions for operator approval.
+  Ask whether basic support is sufficient before adding advanced functionality.
+- Obtain operator approval before expanding an approved scope or making
+  significant Git workflow or architectural decisions.
+- Prefer practical verification on the existing test host, with the required
+  operational approval. Use focused synthetic tests for safety and failure
+  scenarios. Run focused tests during development and full checks before delivery.
+- Make operator commands self-documenting with usage, examples and early
+  argument validation.
+- Investigate dependency deprecation warnings. Keep warnings visible and
+  address them proportionately.
+
 ## Implementation and review
 
 Use ordinary inventory, assertions and fully qualified Ansible modules. Keep

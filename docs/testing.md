@@ -6,12 +6,13 @@
 | --- | --- | --- |
 | `help` | Read the Makefile | Local command list |
 | `setup` | `uv sync --locked` | Synchronize the project environment |
-| `test` | `.venv/bin/python -m pytest -q` | Synthetic inventory, target guards, Git exclusions and update/replacement tests |
+| `test` | `.venv/bin/python -m pytest -q` | Synthetic inventory, target guards, DNS caching and isolation, Git exclusions, update/replacement tests |
 | `lint` | Commands below | Example inventories, collection manifest and validation play |
 | `validate-ssh` | `SP_OPS_VALIDATE_SSH=1 sh playbooks/validate-local.sh` with the native selection variables | Local SSH pin and client policy validation |
 | `preflight` | `SP_OPS_PREFLIGHT=1 sh playbooks/validate-local.sh` with the native selection variables | Read-only inspection of one approved host |
 | `preflight-interactive` | Append `--ask-become-pass` to the native preflight command in a terminal | Read-only inspection with an Ansible sudo password prompt |
 | `provision` | `sh playbooks/validate-local.sh provision` with explicit selection variables | Guarded base role. Use `CHECK=1` or native `--check` for preview. |
+| `qualify-dns` | `sh playbooks/validate-local.sh qualify-dns --ask-become-pass` with explicit selection variables | Isolated systemd-resolved DNS qualification on one approved host. |
 
 Run the two lint commands from the checkout with the project tools on PATH.
 
@@ -57,9 +58,10 @@ packages. The qualified tools include Ansible Core 2.22.1, Ansible Lint
 26.11.1, yamllint 1.38.0, pytest 9.2.0 and PyYAML 6.0.5. No external
 collection or managed host was exercised.
 
-The tools emitted upstream deprecation notices for DSA and the `oneline`
-and `tree` callbacks. Ansible Lint reported no rule violations. Recheck
-these notices when upgrading Core or its dependencies.
+Ansible Core 2.22.1 imports deprecated DSA classes from cryptography 51.0.1
+during SSH agent module initialization. The SP-OPS SSH baseline requires
+Ed25519. Keep the warning visible and reassess it during dependency
+qualification. The tools also reported deprecated `oneline` and `tree` callbacks.
 
 ## Dependency changes
 

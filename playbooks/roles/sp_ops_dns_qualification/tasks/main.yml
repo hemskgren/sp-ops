@@ -1,0 +1,415 @@
+---
+- name: >-
+    Check the guarded DNS qualification prerequisites and unused test
+    resources
+  ansible.builtin.include_tasks: preflight.yml
+
+- name: Prepare the private DNS fixture and initial state snapshot
+  block:
+    - name: Create the private temporary fixture directory
+      ansible.builtin.file:
+        path: /run/sp-ops-dns-qualification
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Install the isolated DNS fixture helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../tests/fixtures/dns_qualification_fixture.py"
+        dest: /run/sp-ops-dns-qualification/fixture.py
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Capture the initial network and resolver state
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /run/sp-ops-dns-qualification/fixture.py
+          - snapshot
+          - before
+      check_mode: false
+      changed_when: false
+  rescue:
+    - name: Remove incomplete private fixture state
+      ansible.builtin.file:
+        path: /run/sp-ops-dns-qualification
+        state: absent
+
+    - name: Fail after removing incomplete private fixture state
+      ansible.builtin.fail:
+        msg: >-
+          DNS qualification could not capture its initial state. No resolver
+          or network changes were made.
+
+- name: Run isolated DNS caching qualification
+  block:
+    - name: Arm automatic cleanup before creating network state
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemd-run
+          - --collect
+          - --unit=sp-ops-dns-qualification-watchdog
+          - --on-active=15m
+          - --timer-property=AccuracySec=1s
+          - /usr/bin/python3
+          - -I
+          - /run/sp-ops-dns-qualification/fixture.py
+          - cleanup
+      changed_when: true
+
+    - name: Mark whether the runtime resolved drop-in directory is temporary
+      ansible.builtin.stat:
+        path: /run/systemd/resolved.conf.d
+      register: sp_ops_dns_qualification_runtime_dir
+
+    - name: Require an existing runtime drop-in directory to be safe
+      ansible.builtin.assert:
+        that:
+          - >-
+            not sp_ops_dns_qualification_runtime_dir.stat.exists
+            or (
+              sp_ops_dns_qualification_runtime_dir.stat.isdir
+              and not sp_ops_dns_qualification_runtime_dir.stat.islnk
+              and sp_ops_dns_qualification_runtime_dir.stat.pw_name == 'root'
+              and not (
+                sp_ops_dns_qualification_runtime_dir.stat.mode[-2:]
+                | regex_search('[2367]')
+              )
+            )
+        fail_msg: >-
+          The existing runtime resolved drop-in directory is not a safe
+          root-owned directory.
+
+    - name: Mark a newly created runtime resolved drop-in directory
+      ansible.builtin.file:
+        path: /run/sp-ops-dns-qualification/resolved-conf-dir-created
+        state: touch
+        owner: root
+        group: root
+        mode: "0600"
+      when: not sp_ops_dns_qualification_runtime_dir.stat.exists
+
+    - name: Create the runtime resolved drop-in directory when absent
+      ansible.builtin.file:
+        path: /run/systemd/resolved.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: not sp_ops_dns_qualification_runtime_dir.stat.exists
+
+    - name: Select a non-overlapping point-to-point fixture subnet
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /run/sp-ops-dns-qualification/fixture.py
+          - network
+          - "{{ sp_ops_dns_qualification_id }}"
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_network
+
+    - name: Save the unique fixture network values
+      ansible.builtin.set_fact:
+        sp_ops_dns_qualification_net: >-
+          {{ sp_ops_dns_qualification_network.stdout | from_json }}
+        sp_ops_dns_qualification_domain: >-
+          dnsq-{{ sp_ops_dns_qualification_id }}.test
+
+    - name: Create the isolated fixture network namespace
+      ansible.builtin.command:
+        argv: [/usr/sbin/ip, netns, add, spopsdnsq]
+      changed_when: true
+
+    - name: Create a dedicated veth pair for fixture DNS only
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/ip
+          - link
+          - add
+          - spopsq0
+          - type
+          - veth
+          - peer
+          - name
+          - spopsq1
+      changed_when: true
+
+    - name: Move the fixture peer into the isolated namespace
+      ansible.builtin.command:
+        argv: [/usr/sbin/ip, link, set, spopsq1, netns, spopsdnsq]
+      changed_when: true
+
+    - name: Configure only the new host-side fixture link
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/ip
+          - address
+          - add
+          - "{{ sp_ops_dns_qualification_net.host_address }}/30"
+          - dev
+          - spopsq0
+      changed_when: true
+
+    - name: Bring up the new host-side fixture link
+      ansible.builtin.command:
+        argv: [/usr/sbin/ip, link, set, dev, spopsq0, up]
+      changed_when: true
+
+    - name: Bring up loopback inside the isolated namespace
+      ansible.builtin.command:
+        argv: [/usr/sbin/ip, -n, spopsdnsq, link, set, lo, up]
+      changed_when: true
+
+    - name: Configure the isolated namespace fixture address
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/ip
+          - -n
+          - spopsdnsq
+          - address
+          - add
+          - "{{ sp_ops_dns_qualification_net.namespace_address }}/30"
+          - dev
+          - spopsq1
+      changed_when: true
+
+    - name: Bring up the namespace-side fixture link
+      ansible.builtin.command:
+        argv: [/usr/sbin/ip, -n, spopsdnsq, link, set, dev, spopsq1, up]
+      changed_when: true
+
+    - name: Require the fixture namespace to have no default route
+      ansible.builtin.command:
+        argv: [/usr/sbin/ip, -n, spopsdnsq, route, show, default]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_default_route
+      failed_when: >-
+        sp_ops_dns_qualification_default_route.rc != 0
+        or sp_ops_dns_qualification_default_route.stdout | trim != ''
+
+    - name: Start the fixture DNS server inside the isolated namespace
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemd-run
+          - --collect
+          - --no-block
+          - --unit=sp-ops-dns-qualification-fixture
+          - --property=RuntimeMaxSec=15m
+          - /usr/sbin/ip
+          - netns
+          - exec
+          - spopsdnsq
+          - /usr/bin/python3
+          - -I
+          - /run/sp-ops-dns-qualification/fixture.py
+          - serve
+          - "{{ sp_ops_dns_qualification_net.namespace_address }}"
+          - "{{ sp_ops_dns_qualification_domain }}"
+      changed_when: true
+
+    - name: Wait for the isolated fixture service to become active
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - is-active
+          - sp-ops-dns-qualification-fixture.service
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_fixture_active
+      until: sp_ops_dns_qualification_fixture_active.rc == 0
+      retries: 10
+      delay: 1
+
+    - name: Record pending application of the temporary resolved policy
+      ansible.builtin.copy:
+        dest: /run/sp-ops-dns-qualification/resolved-overlay-applied
+        owner: root
+        group: root
+        mode: "0600"
+        content: "pending"
+
+    - name: Apply temporary cache policy with 30 seconds of stale retention
+      ansible.builtin.copy:
+        dest: /run/systemd/resolved.conf.d/zzzz-sp-ops-dns-qualification.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Resolve]
+          Cache=yes
+          StaleRetentionSec=30
+
+    - name: Mark the temporary resolved policy as applied
+      ansible.builtin.copy:
+        dest: /run/sp-ops-dns-qualification/resolved-overlay-applied
+        owner: root
+        group: root
+        mode: "0600"
+        content: "applied"
+
+    - name: Reload or restart resolved for the runtime test policy
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/systemctl
+          - reload-or-restart
+          - systemd-resolved.service
+      changed_when: true
+
+    - name: Read effective runtime resolved configuration
+      ansible.builtin.command:
+        argv: [/usr/bin/systemd-analyze, cat-config, systemd/resolved.conf]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_effective
+
+    - name: Verify effective runtime caching and stale retention
+      ansible.builtin.assert:
+        that:
+          - >-
+            (
+              sp_ops_dns_qualification_effective.stdout
+              | regex_findall('(?m)^Cache=(.+)$')
+              | last | default('')
+            ) == 'yes'
+          - >-
+            (
+              sp_ops_dns_qualification_effective.stdout
+              | regex_findall('(?m)^StaleRetentionSec=(.+)$')
+              | last | default('')
+            ) == '30'
+        fail_msg: >-
+          The temporary runtime cache policy did not take effective precedence.
+
+    - name: Set the fixture link DNS server after applying the runtime policy
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/resolvectl
+          - dns
+          - spopsq0
+          - "{{ sp_ops_dns_qualification_net.namespace_address }}"
+      changed_when: true
+
+    - name: Route only the generated fixture domain to the test link
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/resolvectl
+          - domain
+          - spopsq0
+          - "~{{ sp_ops_dns_qualification_domain }}"
+      changed_when: true
+
+    - name: Disable default DNS routing on the test link
+      ansible.builtin.command:
+        argv: [/usr/bin/resolvectl, default-route, spopsq0, "no"]
+      changed_when: true
+
+    - name: Verify the test link DNS and route-only domain
+      ansible.builtin.command:
+        argv: [/usr/bin/resolvectl, status, spopsq0]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_link_status
+      failed_when: >-
+        sp_ops_dns_qualification_net.namespace_address
+        not in sp_ops_dns_qualification_link_status.stdout
+        or ('~' ~ sp_ops_dns_qualification_domain)
+        not in sp_ops_dns_qualification_link_status.stdout
+        or (sp_ops_dns_qualification_link_status.stdout_lines | map('trim')
+        | intersect(['DefaultRoute setting: no', 'Default Route: no'])
+        | length == 0)
+
+    - name: Create the fixture mode file
+      ansible.builtin.copy:
+        dest: /run/sp-ops-dns-qualification/mode
+        owner: root
+        group: root
+        mode: "0600"
+        content: "answer"
+
+    - name: Verify caching, stale retention and recovery through application NSS
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /run/sp-ops-dns-qualification/fixture.py
+          - qualify
+          - "{{ sp_ops_dns_qualification_domain }}"
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_results
+
+    - name: Read resolver statistics after live fixture queries
+      ansible.builtin.command:
+        argv: [/usr/bin/resolvectl, statistics]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_statistics
+
+    - name: Report measured DNS qualification and resolver statistics
+      ansible.builtin.debug:
+        msg:
+          fixture_domain: "{{ sp_ops_dns_qualification_domain }}"
+          qualification: >-
+            {{ sp_ops_dns_qualification_results.stdout | from_json }}
+          resolver_statistics: >-
+            {{ sp_ops_dns_qualification_statistics.stdout_lines }}
+
+  rescue:
+    - name: Report DNS qualification failure before cleanup
+      ansible.builtin.fail:
+        msg: >-
+          DNS qualification failed. The always block will restore runtime
+          resolver and network state; inspect preceding sanitized task output.
+
+  always:
+    - name: Clean temporary DNS state and verify original state
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /run/sp-ops-dns-qualification/fixture.py
+          - cleanup
+          - keep
+      check_mode: false
+      changed_when: true
+
+    - name: Remove the completed fixture and snapshot files
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - /run/sp-ops-dns-qualification/fixture.py
+          - cleanup
+      check_mode: false
+      changed_when: true
+
+    - name: Verify persistent stale retention is still disabled
+      ansible.builtin.command:
+        argv: [/usr/bin/systemd-analyze, cat-config, systemd/resolved.conf]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_dns_qualification_persistent_after
+
+    - name: Require cleanup to restore zero stale retention
+      ansible.builtin.assert:
+        that:
+          - >-
+            (
+              sp_ops_dns_qualification_persistent_after.stdout
+              | regex_findall('(?m)^Cache=(.+)$')
+              | last | default('')
+            ) == 'yes'
+          - >-
+            (
+              sp_ops_dns_qualification_persistent_after.stdout
+              | regex_findall('(?m)^StaleRetentionSec=(.+)$')
+              | last | default('')
+            ) == '0'
+        fail_msg: >-
+          Cleanup did not restore the persistent zero-stale resolver policy.

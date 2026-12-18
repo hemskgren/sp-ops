@@ -1,0 +1,5 @@
+---
+- name: Reload or restart systemd-resolved
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, reload-or-restart, systemd-resolved.service]
+  changed_when: true

@@ -30,6 +30,8 @@
           {{ sp_ops_plan.selection.ntp_policy | default('preserve') }}
         sp_ops_time_action: >-
           {{ sp_ops_plan.selection.time_action | default('verify') }}
+        sp_ops_dns_stale_retention_seconds: >-
+          {{ sp_ops_plan.selection.dns_stale_retention_seconds | default(0) }}
       changed_when: false
 
 - name: Provision the selected capability
@@ -54,3 +56,8 @@
       ansible.builtin.include_role:
         name: sp_ops_time_sync
       when: sp_ops_selected_capability == 'time_sync'
+
+    - name: Run the selected DNS caching role
+      ansible.builtin.include_role:
+        name: sp_ops_dns_caching
+      when: sp_ops_selected_capability == 'dns_caching'

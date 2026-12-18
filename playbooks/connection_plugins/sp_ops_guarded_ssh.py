@@ -34,12 +34,13 @@ class Connection(SshConnection):
             raise AnsibleConnectionFailure("Provisioning requires a successful guarded preflight in this run.") from exc
         options = guarded_ssh_options(self.route, address, snapshot)
         options["pipelining"] = True
+        options["ssh_transfer_method"] = "piped"
         self._play_context.no_log = True
         super().set_options(direct=options)
 
     def _build_command(self, binary, subsystem, *other_args):
         if subsystem != "ssh":
-            raise AnsibleConnectionFailure("This provisioning path requires pipelined Ansible modules.")
+            raise AnsibleConnectionFailure("The guarded connection requires SSH and piped file transfers.")
         try:
             revalidate_route(self.approved_host, self.route, self.destination)
         except InvalidConfiguration as exc:

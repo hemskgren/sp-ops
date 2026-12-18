@@ -50,10 +50,10 @@ jobs:
           git diff --exit-code HEAD -- uv.lock
           printf 'Identical versions after both syncs for %s packages\n' "$(wc -l < "$scratch/second.txt")"
           sha256sum uv.lock "$scratch/second.txt"
-      - name: Lint and test
-        run: |
-          make lint
-          make test
+      - name: Lint
+        run: make lint
+      - name: Test
+        run: make test
 
   secret-scan:
     runs-on: ubuntu-26.04
