@@ -39,7 +39,7 @@ def response_flags(packet):
 
 
 def test_fixture_returns_positive_ttl_and_negative_soa_ttl():
-    name = "positive.run.invalid"
+    name = "positive.run.test"
     query = dns_query(name)
     decoded, question, (qtype, _) = fixture.decode_question(query)
     answer = fixture.response(query, question, qtype, "answer")
@@ -47,7 +47,7 @@ def test_fixture_returns_positive_ttl_and_negative_soa_ttl():
     assert decoded == name
     assert struct.unpack("!I", answer[answer_offset + 6:answer_offset + 10])[0] == 5
 
-    negative_query = dns_query("missing.run.invalid")
+    negative_query = dns_query("missing.run.test")
     _, negative_question, (negative_qtype, _) = fixture.decode_question(negative_query)
     negative = fixture.response(negative_query, negative_question, negative_qtype, "answer")
     assert response_flags(negative) & 0xF == 3
@@ -64,13 +64,13 @@ def test_fixture_socket_counts_queries_and_supports_fail_and_drop(tmp_path, monk
     process = subprocess.Popen(
         [
             sys.executable, "-I", str(FIXTURE_PATH), "serve", "127.0.0.1",
-            "run.invalid", "--port", str(port),
+            "run.test", "--port", str(port),
         ],
         text=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
-    query = dns_query("positive.run.invalid")
+    query = dns_query("positive.run.test")
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             client.settimeout(1)
@@ -91,22 +91,22 @@ def test_fixture_socket_counts_queries_and_supports_fail_and_drop(tmp_path, monk
                 client.sendto(query, ("127.0.0.1", port))
                 client.recvfrom(1024)
             counters = json.loads((tmp_path / "counters.json").read_text())
-            assert counters["positive.run.invalid/1"]["queries"] == 3
+            assert counters["positive.run.test/1"]["queries"] == 3
 
             (tmp_path / "mode").write_text("servfail")
             client.sendto(query, ("127.0.0.1", port))
             failure, _ = client.recvfrom(1024)
             assert response_flags(failure) & 0xF == 2
             counters = json.loads((tmp_path / "counters.json").read_text())
-            assert counters["positive.run.invalid/1"]["last_rcode"] == 2
+            assert counters["positive.run.test/1"]["last_rcode"] == 2
 
             (tmp_path / "mode").write_text("drop")
             client.sendto(query, ("127.0.0.1", port))
             with pytest.raises(TimeoutError):
                 client.recvfrom(1024)
             counters = json.loads((tmp_path / "counters.json").read_text())
-            assert counters["positive.run.invalid/1"]["queries"] == 5
-            assert counters["positive.run.invalid/1"]["last_rcode"] is None
+            assert counters["positive.run.test/1"]["queries"] == 5
+            assert counters["positive.run.test/1"]["last_rcode"] is None
     finally:
         process.terminate()
         process.wait(timeout=3)
@@ -115,7 +115,7 @@ def test_fixture_socket_counts_queries_and_supports_fail_and_drop(tmp_path, monk
 def test_client_includes_fixture_counter_with_bounded_getent(tmp_path, monkeypatch):
     counters = tmp_path / "counters.json"
     counters.write_text(json.dumps({
-        "positive.run.invalid/1": {"queries": 1, "last_rcode": 0}
+        "positive.run.test/1": {"queries": 1, "last_rcode": 0}
     }))
     monkeypatch.setattr(fixture, "COUNTERS", counters)
     observed = {}
@@ -126,11 +126,11 @@ def test_client_includes_fixture_counter_with_bounded_getent(tmp_path, monkeypat
         return subprocess.CompletedProcess(argv, 0, "192.0.2.44 STREAM\n", "")
 
     monkeypatch.setattr(fixture.subprocess, "run", fake_run)
-    result = fixture.run_client("positive.run.invalid.", timeout=15)
+    result = fixture.run_client("positive.run.test.", timeout=15)
     assert result["returncode"] == 0
     assert result["fixture_counter"]["queries"] == 1
     assert observed["argv"] == [
-        "/usr/bin/getent", "ahostsv4", "positive.run.invalid."
+        "/usr/bin/getent", "ahostsv4", "positive.run.test."
     ]
     assert observed["timeout"] == 15
 
@@ -192,7 +192,7 @@ def test_qualification_sequence_measures_ttl_stale_and_recovery(monkeypatch):
     monkeypatch.setattr(
         fixture, "set_mode", lambda value: mode.update(value=value)
     )
-    report = fixture.qualify("dnsq.invalid")
+    report = fixture.qualify("dnsq.test")
 
     assert report["positive"]["cache_hit"]["fixture_counter"]["queries"] == 1
     assert report["negative"]["after_ttl"]["fixture_counter"]["queries"] == 2
@@ -260,10 +260,10 @@ def test_test_link_accepts_both_default_route_formats(ansible_plugins, default_r
     )
     task = next(item for block in tasks for item in block.get("block", [])
                 if item["name"] == "Verify the test link DNS and route-only domain")
-    output = "DNS Servers: 192.0.2.53\n DNS Domain: ~test.invalid\n " + default_route
+    output = "DNS Servers: 192.0.2.53\n DNS Domain: ~test.test\n " + default_route
     variables = {
         "sp_ops_dns_qualification_net": {"namespace_address": "192.0.2.53"},
-        "sp_ops_dns_qualification_domain": "test.invalid",
+        "sp_ops_dns_qualification_domain": "test.test",
         "sp_ops_dns_qualification_link_status": {
             "stdout": output, "stdout_lines": output.splitlines(),
         },

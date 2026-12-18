@@ -118,7 +118,7 @@
         sp_ops_dns_qualification_net: >-
           {{ sp_ops_dns_qualification_network.stdout | from_json }}
         sp_ops_dns_qualification_domain: >-
-          dnsq-{{ sp_ops_dns_qualification_id }}.invalid
+          dnsq-{{ sp_ops_dns_qualification_id }}.test
 
     - name: Create the isolated fixture network namespace
       ansible.builtin.command:

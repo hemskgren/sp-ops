@@ -82,7 +82,7 @@ The qualification performs these checks:
    `StaleRetentionSec=0`.
 3. Configure a temporary runtime overlay with `StaleRetentionSec=30` and
    verify the last effective merged values and runtime state.
-4. Route only the generated `.invalid` test suffix over the dedicated veth.
+4. Route only the generated subdomain of `.test` over the dedicated veth.
    Queries are absolute names (trailing root dot), the test link has
    `DefaultRoute=no`, and all other names retain their existing resolver
    routes.
