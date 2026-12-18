@@ -67,6 +67,19 @@ if command[0] == "/usr/bin/timeout":
     print("administration=" + {"'unavailable'" if unprivileged else "'root'"})
     print("complete=yes")
     sys.exit(0)
+if case.startswith("base-transfer") and command[0] != "/usr/bin/sudo":
+    # The disposable service shares the controller's fixture filesystem.
+    # Run Ansible's staging and cleanup shell commands under the test account.
+    if command[0] == "dd":
+        destination = Path(next(arg[3:] for arg in command if arg.startswith("of=")))
+        assert destination.is_relative_to(Path(__file__).parent)
+        Path(__file__).with_name("transferred").touch()
+        if case == "base-transfer-interrupt":
+            destination.write_bytes(sys.stdin.buffer.read(2))
+            sys.exit(1)
+        if case == "base-transfer-drift":
+            Path(__file__).with_name("simulated").touch()
+    os.execv("/bin/sh", ["/bin/sh", "-c", os.environ["SSH_ORIGINAL_COMMAND"]])
 if case == "base-root":
     assert "/usr/bin/python3" in command
     os.execv("/bin/sh", ["/bin/sh", "-c", os.environ["SSH_ORIGINAL_COMMAND"]])
@@ -74,10 +87,11 @@ assert command[0] == "/usr/bin/sudo" and "-k" in command
 assert command[command.index("-u") + 1] == "root"
 shell = command[command.index("-u") + 2:][:3]
 assert shell[0:2] == ["/bin/sh", "-c"]
-if case.startswith("base-") and case != "base-interactive":
+if case.startswith("base-") and case not in {"base-interactive", "base-transfer-interactive"}:
     assert "-n" in command
 assert {FIXTURE_REPLY!r} not in os.environ["SSH_ORIGINAL_COMMAND"]
-if case not in ("passwordless", "base-apply", "base-plan-reject", "base-route-drift", "base-no-python"):
+if case not in ("passwordless", "base-apply", "base-plan-reject", "base-route-drift", "base-no-python",
+                "base-transfer", "base-transfer-interrupt", "base-transfer-drift"):
     if "-n" in command:
         sys.exit("sudo: a password is required")
     sys.stderr.write(command[command.index("-p") + 1])

@@ -39,8 +39,11 @@ explicit profile, fixed arguments and cleared Ansible environment exclude
 ambient SSH config, proxies, reused sessions and forwarding. The base role
 uses the native SSH transport with the same route and trust snapshot, and
 revalidates immediately before each module connection. It uses pipelining
-and requires successful preflight within the same invocation. Bastions
-require separate qualification.
+and Ansible's explicit `piped` file-transfer method. Transfers use the same
+guarded SSH command path and revalidation, with standard Ansible temporary
+files and privileged installation. SFTP and SCP remain excluded. Successful
+preflight is required within the same invocation. Bastions require separate
+qualification.
 
 Preflight's sudo check revalidates the destination before a fresh SSH
 connection and uses the same trust snapshot and policy. Facts are collected
