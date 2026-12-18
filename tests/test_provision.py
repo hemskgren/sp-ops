@@ -97,6 +97,29 @@ def test_ufw_retry_accepts_only_owned_rollback_state(ansible_plugins, prefix):
         assert templar.evaluate_conditional(trust_as_template(task["ansible.builtin.assert"]["that"])) is accepted
 
 
+@pytest.mark.parametrize("capability, transaction, accepted", [
+    ("firewall", "Inst ufw (0.36 Ubuntu [all])", True),
+    ("firewall", "Inst ufw [0.35] (0.36 Ubuntu [all])", False),
+    ("firewall", "Remv unrelated [1.0]", False),
+    ("docker", "Inst docker-ce [29.9] (29.10 Docker CE [amd64])", True),
+    ("docker", "Inst unrelated [1.0] (2.0 Ubuntu [amd64])", False),
+    ("docker", "Remv unrelated [1.0]", False),
+])
+def test_container_package_transaction_guards(ansible_plugins, capability, transaction, accepted):
+    role = ROOT / f"playbooks/roles/sp_ops_{capability}"
+    task = next(t for t in yaml.safe_load((role / "tasks/main.yml").read_text())
+                if t["name"].startswith("Reject package removals" if capability == "docker" else
+                                        "Reject removals"))
+    variables = {f"sp_ops_{capability}_simulation": {"stdout": transaction, "stdout_lines": [transaction]}}
+    if capability == "docker":
+        variables.update(yaml.safe_load((role / "vars/main.yml").read_text()))
+    conditions = task["ansible.builtin.assert"]["that"]
+    if isinstance(conditions, str):
+        conditions = [conditions]
+    templar = Templar(variables=variables)
+    assert all(templar.evaluate_conditional(trust_as_template(c)) for c in conditions) is accepted
+
+
 @pytest.mark.parametrize("case", [
     "base-apply", "base-interactive", "base-root", "base-plan-reject", "base-route-drift", "base-no-python",
 ])
