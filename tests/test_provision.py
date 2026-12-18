@@ -21,6 +21,8 @@ MAKE = ["make", "provision", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-0
     (["CAPABILITIES=missing"], {}, "Unknown, blank or duplicate"),
     (["CAPABILITIES=admin_access"], {"admin_access": True}, "unavailable"),
     (["CAPABILITIES=docker"], {"docker": True}, "firewall capability"),
+    (["CAPABILITIES=application_checkout"], {"application_checkout": True}, "Cannot read application.yml"),
+    (["CAPABILITIES=application_deploy"], {"application_deploy": True}, "Enable and independently apply Docker and firewall"),
     ([], {}, "disabled in this installation"),
     (["TARGET=all"], {"base": True}, "Broad, empty and implicit targets"),
     (["TARGET=managed_hosts"], {"base": True}, "exact alias"),

@@ -1,0 +1,10 @@
+---
+- name: Inspect the approved serving certificate bundle
+  ansible.builtin.include_tasks: inspect.yml
+
+- name: Require all approved serving certificate files to be installed
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: Apply the independently approved certificate upload first.
+  loop: "{{ sp_ops_app_certificates_existing.results }}"
+  no_log: true

@@ -1,0 +1,88 @@
+---
+- name: Verify the selected installed application configuration
+  ansible.builtin.include_tasks: inspect.yml
+  vars:
+    sp_ops_app_deploy_require_settings: true
+
+- name: Verify the independently installed serving certificates
+  ansible.builtin.include_role:
+    name: sp_ops_app_certificates
+    tasks_from: verify.yml
+
+- name: Require the existing Docker forwarding protections
+  ansible.builtin.include_role:
+    name: sp_ops_firewall
+    tasks_from: verify.yml
+  vars:
+    sp_ops_firewall_require_docker_jump: true
+
+- name: Verify Docker is active before application deployment
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, docker.service]
+  check_mode: false
+  changed_when: false
+
+- name: Show the approved deployment command sequence
+  ansible.builtin.debug:
+    msg: >-
+      Apply runs the explicitly approved application check, preview, apply
+      and status commands in the selected checkout. Check mode verifies
+      prerequisites only, since application preview can build images or
+      create application metadata. Configuration and certificates are not
+      regenerated or replaced by this role.
+
+- name: Run existing application deployment commands in order
+  ansible.builtin.include_tasks: command.yml
+  loop: [check, preview, apply, status]
+  loop_control:
+    loop_var: sp_ops_app_deploy_action
+  when: not ansible_check_mode
+
+- name: Confirm application configuration and credentials were preserved
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item.item.path }}"
+    follow: false
+    checksum_algorithm: sha256
+  loop: "{{ sp_ops_app_deploy_config_files.results }}"
+  register: sp_ops_app_deploy_config_after
+  failed_when: >-
+    not sp_ops_app_deploy_config_after.stat.isreg | default(false)
+    or sp_ops_app_deploy_config_after.stat.checksum != item.stat.checksum
+    or sp_ops_app_deploy_config_after.stat.mode != item.stat.mode
+    or sp_ops_app_deploy_config_after.stat.uid != item.stat.uid
+  no_log: true
+  when: not ansible_check_mode
+
+- name: Verify the serving certificate bundle remains unchanged
+  ansible.builtin.include_role:
+    name: sp_ops_app_certificates
+    tasks_from: verify.yml
+  when: not ansible_check_mode
+
+- name: Verify Docker forwarding protections after application startup
+  ansible.builtin.include_role:
+    name: sp_ops_firewall
+    tasks_from: verify.yml
+  vars:
+    sp_ops_firewall_require_docker_jump: true
+  when: not ansible_check_mode
+
+- name: Verify application health through approved local HTTPS endpoints
+  ansible.builtin.uri:
+    url: "{{ item }}"
+    ca_path: "{{ sp_ops_application.checkout }}/{{ sp_ops_certificate_trust }}"
+    validate_certs: true
+    use_proxy: false
+    use_netrc: false
+    follow_redirects: none
+    status_code: 200
+    timeout: 5
+  register: sp_ops_app_deploy_health
+  until: >-
+    sp_ops_app_deploy_health.status | default(0) == 200
+    and sp_ops_app_deploy_health.json.status | default('') == 'ok'
+  retries: 12
+  delay: 5
+  loop: "{{ sp_ops_application_deployment.health }}"
+  changed_when: false
+  when: not ansible_check_mode

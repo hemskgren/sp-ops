@@ -27,6 +27,7 @@ help:
 	    'TARGET is required. Validation and preflight accept ENV and INSTALLATION defaults from .env.' \
 	    'Provision and qualify-dns require explicit ENV, INSTALLATION, TARGET and CAPABILITIES.' \
 	    'Provision: CHECK=0|1, ASK_BECOME_PASS=0|1; TIME_ACTION=stage|activate|verify with time_sync.' \
+	    'Application operations: application_checkout, application_initialize, application_certificates, application_deploy.' \
 	    'Validation accepts an optional comma-separated CAPABILITIES list.' \
 	    'Preflight requires one exact host; validation and SSH readiness accept named groups.'
 

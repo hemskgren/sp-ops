@@ -43,6 +43,18 @@
           {{ sp_ops_plan.selection.docker_log_max_size_mb | default(20) }}
         sp_ops_docker_log_max_files: >-
           {{ sp_ops_plan.selection.docker_log_max_files | default(5) }}
+        sp_ops_application: >-
+          {{ sp_ops_plan.selection.application | default({}) }}
+        sp_ops_application_owner: >-
+          {{ sp_ops_plan.selection.application_owner | default('') }}
+        sp_ops_certificate_files: >-
+          {{ sp_ops_plan.certificate_files | default([]) }}
+        sp_ops_certificate_directories: >-
+          {{ sp_ops_plan.certificate_directories | default([]) }}
+        sp_ops_certificate_trust: >-
+          {{ sp_ops_plan.certificate_trust | default('') }}
+        sp_ops_application_deployment: >-
+          {{ sp_ops_plan.deployment | default({}) }}
       changed_when: false
 
 - name: Provision the selected capability
@@ -92,3 +104,24 @@
       ansible.builtin.include_role:
         name: sp_ops_docker
       when: sp_ops_selected_capability == 'docker'
+
+    - name: Select the application source revision
+      ansible.builtin.include_role:
+        name: sp_ops_app_checkout
+      when: sp_ops_selected_capability == 'application_checkout'
+
+    - name: Install the validated serving certificates
+      ansible.builtin.include_role:
+        name: sp_ops_app_certificates
+      when: sp_ops_selected_capability == 'application_certificates'
+
+    - name: Initialize application configuration
+      ansible.builtin.include_role:
+        name: sp_ops_app_deploy
+        tasks_from: initialize.yml
+      when: sp_ops_selected_capability == 'application_initialize'
+
+    - name: Run the approved application deployment
+      ansible.builtin.include_role:
+        name: sp_ops_app_deploy
+      when: sp_ops_selected_capability == 'application_deploy'

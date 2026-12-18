@@ -1,0 +1,61 @@
+---
+- name: Verify the selected application checkout
+  ansible.builtin.include_role:
+    name: sp_ops_app_checkout
+    tasks_from: verify.yml
+
+- name: Verify certificate paths are ignored by the application repository
+  ansible.builtin.command:
+    argv: [/usr/bin/git, check-ignore, --quiet, --, "{{ item.path }}"]
+    chdir: "{{ sp_ops_application.checkout }}"
+  environment:
+    GIT_CONFIG_GLOBAL: /dev/null
+    GIT_CONFIG_NOSYSTEM: "1"
+    GIT_CONFIG_COUNT: "0"
+  become: false
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_certificate_files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  no_log: true
+
+- name: Inspect prospective certificate directories
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item }}"
+    follow: false
+  loop: "{{ sp_ops_certificate_directories }}"
+  register: sp_ops_app_certificates_directories
+
+- name: Refuse unsafe certificate directory paths
+  ansible.builtin.assert:
+    that: >-
+      not item.stat.exists
+      or (item.stat.isdir | default(false)
+          and item.stat.pw_name == sp_ops_application_owner
+          and not item.stat.wgrp and not item.stat.woth)
+    fail_msg: Review certificate directory ownership and symlinks.
+  loop: "{{ sp_ops_app_certificates_directories.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Inspect all destination files before writing any certificates
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item.path }}"
+    follow: false
+    checksum_algorithm: sha256
+  loop: "{{ sp_ops_certificate_files }}"
+  register: sp_ops_app_certificates_existing
+  no_log: true
+
+- name: Refuse replacement of different or unsafe certificate material
+  ansible.builtin.assert:
+    that: >-
+      not item.stat.exists
+      or (item.stat.isreg | default(false)
+          and item.stat.pw_name == sp_ops_application_owner
+          and item.stat.checksum == item.item.checksum
+          and item.stat.mode == item.item.mode)
+    fail_msg: Review existing certificate material before approving replacement.
+  loop: "{{ sp_ops_app_certificates_existing.results }}"
+  no_log: true

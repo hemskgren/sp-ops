@@ -1,10 +1,12 @@
 """Validate on the controller and optionally inspect one prepared SSH host."""
 
 import ipaddress
+import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -13,6 +15,7 @@ import tempfile
 import uuid
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import yaml
 from ansible import context
@@ -35,6 +38,10 @@ CAPABILITIES = {
     "logging": True,
     "docker": True,
     "dns_caching": True,
+    "application_checkout": True,
+    "application_certificates": True,
+    "application_initialize": True,
+    "application_deploy": True,
 }
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
@@ -255,6 +262,9 @@ def validate_policy(values, environment, installation, requested):
     for name in selected:
         require(enabled.get(name, False), f"Capability {name} is disabled in this installation.")
         require(CAPABILITIES[name], f"Capability {name} is unavailable in this version of SP-OPS.")
+    if "application_deploy" in selected:
+        require(enabled.get("docker") and enabled.get("firewall"),
+                "Enable and independently apply Docker and firewall before application deployment.")
     if "dns_caching" in selected:
         retention = values.get("sp_ops_dns_stale_retention_seconds", 0)
         require(type(retention) is int and 0 <= retention <= 3600,
@@ -350,6 +360,272 @@ def local_command(command, message, **kwargs):
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         raise InvalidConfiguration(message) from exc
+
+
+APPLICATION_CAPABILITIES = {"application_checkout", "application_certificates",
+                            "application_initialize", "application_deploy"}
+
+
+def application_selection(install, target):
+    values = read_yaml(install / "application.yml")
+    required = {"kind", "hub_id", "instance", "target", "repository", "checkout", "version"}
+    require(required <= values.keys() <= required | {"deployment"},
+            "application.yml must declare kind, hub_id, instance, target, repository, checkout and version.")
+    for key in ("kind", "hub_id", "instance"):
+        require(isinstance(values[key], str) and len(values[key]) <= 64
+                and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", values[key]),
+                f"Invalid application {key}. Use up to 64 lowercase letters, digits and separating hyphens.")
+    require(values["target"] == target, "Application target must match the selected host alias.")
+    repository = values["repository"]
+    require(isinstance(repository, str) and re.fullmatch(
+        r"https://[a-zA-Z0-9.-]+/[a-zA-Z0-9_./-]+", repository)
+        and all(part not in {"", ".", ".."} for part in repository[8:].split("/")),
+        "Use a literal HTTPS Git repository URL without credentials or URL parameters.")
+    checkout = values["checkout"]
+    require(isinstance(checkout, str) and re.fullmatch(r"/srv/[a-zA-Z0-9][a-zA-Z0-9_.-]*", checkout),
+            "Select a dedicated application checkout directly under /srv.")
+    version = values["version"]
+    require(isinstance(version, dict) and set(version) in ({"commit"}, {"tag", "commit"})
+            and isinstance(version["commit"], str) and re.fullmatch(r"[0-9a-f]{40}", version["commit"]),
+            "Select an explicit full Git commit; for a tag also record its approved commit.")
+    if "tag" in version:
+        require(isinstance(version["tag"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", version["tag"])
+                and ".." not in version["tag"] and "//" not in version["tag"],
+                "Invalid literal Git tag.")
+        local_command(["/usr/bin/git", "check-ref-format", f"refs/tags/{version['tag']}"],
+                      "Invalid Git tag reference.")
+    return values
+
+
+def application_command(argv, instance):
+    require(isinstance(argv, list) and len(argv) >= 2 and all(isinstance(arg, str) for arg in argv)
+            and argv[0].startswith("./") and instance in argv[1:],
+            "Use a literal application command argument list with a checkout-relative executable and explicit instance.")
+    certificate_path(argv[0][2:])
+    require(all(re.fullmatch(r"[A-Za-z0-9_./:=+,-]+", arg) for arg in argv[1:]),
+            "Application command arguments must be literal and contain no shell or template expressions.")
+    return argv
+
+
+def application_deployment(application, install, snapshot, addresses, initialize=False):
+    deployment = application.get("deployment")
+    require(isinstance(deployment, dict) and set(deployment) == {"configuration", "hub_id_key", "commands", "health"},
+            "Declare deployment configuration, hub_id_key, commands and health in application.yml.")
+    files = deployment["configuration"]
+    require(isinstance(files, list) and files, "Declare the application configuration files.")
+    names = set()
+    result_files = []
+    for index, file in enumerate(files):
+        require(isinstance(file, dict) and {"path", "settings"} <= file.keys()
+                and file.keys() <= {"path", "settings", "initialize", "source"}
+                and not {"initialize", "source"} <= file.keys(),
+                "Each configuration file needs a path and settings, with at most one initializer or private source.")
+        path = file["path"]
+        require(isinstance(path, str) and (path == ".env" or path.endswith("/.env")),
+                "Configuration files must be explicit application-relative .env files.")
+        if path != ".env":
+            certificate_path(path.removesuffix("/.env"))
+        require(path not in names, "Application configuration paths must be unique.")
+        names.add(path)
+        settings = file["settings"]
+        require(isinstance(settings, dict) and settings, "Declare literal non-secret configuration settings.")
+        for key, value in settings.items():
+            require(re.fullmatch(r"[A-Z_][A-Z0-9_]*", key) and isinstance(value, str)
+                    and re.fullmatch(r"[A-Za-z0-9_./:@,+-]*", value)
+                    and not re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY", key),
+                    "Use literal non-secret settings; generate credentials or provide the private initial file separately.")
+        if index == 0:
+            require(isinstance(deployment["hub_id_key"], str)
+                    and settings.get(deployment["hub_id_key"]) == application["hub_id"],
+                    "The primary configuration must explicitly identify the selected Hub ID.")
+        else:
+            require(not (file.keys() & {"initialize", "source"}),
+                    "Only the primary configuration may initialize credentials or use a private source.")
+        entry = {"path": path, "settings": [{"key": key, "value": value} for key, value in settings.items()]}
+        if "initialize" in file:
+            entry["initialize"] = application_command(file["initialize"], application["instance"])
+        if "source" in file:
+            require(isinstance(file["source"], str) and re.fullmatch(r"[a-zA-Z0-9_-]+\.env", file["source"]),
+                    "Use an explicitly named private initial .env file in the external installation.")
+            entry["source"] = f"initial-config-{index}"
+            if initialize:
+                source = install / file["source"]
+                try:
+                    with open(source, encoding="utf-8", opener=open_config_file) as stream:
+                        mode = os.fstat(stream.fileno()).st_mode
+                        require(stat.S_ISREG(mode) and not mode & 0o077,
+                                "The private initial configuration must be a regular file with mode 0600.")
+                        contents = stream.read()
+                except (OSError, UnicodeError) as exc:
+                    raise InvalidConfiguration("Cannot read the private initial configuration safely.") from exc
+                for key, value in settings.items():
+                    matches = re.findall(rf"(?m)^\s*(?:export[ \t]+)?{key}[ \t]*=(.*)$", contents)
+                    require(matches == [value], "The private initial configuration does not match an approved setting.")
+                target = snapshot / entry["source"]
+                target.write_text(contents, encoding="utf-8")
+                target.chmod(0o600)
+        result_files.append(entry)
+    require("initialize" in result_files[0] or "source" in result_files[0],
+            "The primary configuration requires an existing initializer or a private initial file.")
+    commands = deployment["commands"]
+    require(isinstance(commands, dict) and set(commands) == {"check", "preview", "apply", "status"},
+            "Declare the application's existing check, preview, apply and status commands.")
+    for argv in commands.values():
+        application_command(argv, application["instance"])
+    executable = commands["apply"][0]
+    prefix = [executable, application["instance"]]
+    apply = commands["apply"]
+    require(apply[:5] == prefix + ["up", "-d", "--build"]
+            and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", service) for service in apply[5:])
+            and commands["preview"] == prefix + ["--dry-run"] + apply[2:]
+            and commands["check"] == prefix + ["check"]
+            and commands["status"] == prefix + ["ps"],
+            "Use the same approved deployment wrapper and instance for check, dry-run up, up -d --build and ps. "
+            "Preview and apply must select exactly the same services; destructive flags are unsupported.")
+    health = deployment["health"]
+    require(isinstance(health, list) and health, "Declare at least one certificate-verified application health URL.")
+    for url in health:
+        require(isinstance(url, str) and re.fullmatch(r"https://[^\s]+", url),
+                "Use a literal HTTPS health URL on the inspected host.")
+        try:
+            parsed = urlsplit(url) if isinstance(url, str) else None
+            host = ipaddress.ip_address(parsed.hostname) if parsed else None
+            port = parsed.port if parsed else None
+        except ValueError as exc:
+            raise InvalidConfiguration("Use an HTTPS health URL on the inspected host.") from exc
+        require(parsed and parsed.scheme == "https" and host and "@" not in parsed.netloc
+                and (host.is_loopback or str(host) in addresses) and not parsed.username
+                and not parsed.password and not parsed.query and not parsed.fragment
+                and (port is None or 1 <= port <= 65535) and parsed.path.startswith("/")
+                and re.fullmatch(r"[A-Za-z0-9_./-]+", parsed.path),
+                "Use a literal HTTPS health URL on the inspected host without credentials or redirects.")
+    directories = sorted({str(parent) for file in result_files for parent in Path(file["path"]).parents
+                          if str(parent) != "."}, key=lambda path: (path.count("/"), path))
+    executables = sorted({argv[0][2:] for argv in commands.values()} if not initialize else
+                         {file["initialize"][0][2:] for file in result_files if "initialize" in file})
+    return {"configuration": result_files, "directories": directories, "executables": executables,
+            "commands": commands, "health": health}
+
+
+def certificate_path(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_./-]*", value)
+            and all(part and not part.startswith(".") for part in value.split("/")),
+            "Use a regular relative certificate path without traversal or hidden components.")
+    return Path(value)
+
+
+def certificate_file(source, snapshot, name, private=False):
+    relative = certificate_path(name)
+    parent = source
+    for part in relative.parts[:-1]:
+        parent = read_directory(parent / part)
+    path = parent / relative.name
+    if private:
+        try:
+            with open(path, encoding="utf-8", opener=open_config_file) as stream:
+                mode = os.fstat(stream.fileno()).st_mode
+                require(stat.S_ISREG(mode) and not mode & 0o077,
+                        "Certificate private keys must be regular files with restrictive permissions.")
+                contents = stream.read()
+        except (OSError, UnicodeError) as exc:
+            raise InvalidConfiguration("Cannot read the selected serving private key safely.") from exc
+        require(re.fullmatch(r"\s*-----BEGIN (PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----\s+"
+                             r"[A-Za-z0-9+/=\s]+-----END \1-----\s*", contents),
+                "A serving key file must contain exactly one unencrypted PEM private key.")
+    else:
+        contents = read_text(path)
+    destination = snapshot / relative
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination.write_text(contents, encoding="utf-8")
+    destination.chmod(0o600)
+    return destination
+
+
+def ca_public_keys(path, snapshot, *, skip_leaf=False):
+    certificates = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+                              path.read_text(), re.S)
+    keys = []
+    for certificate in certificates[1 if skip_leaf else 0:]:
+        with tempfile.NamedTemporaryFile(mode="w", dir=snapshot, encoding="utf-8") as public:
+            public.write(certificate + "\n")
+            public.flush()
+            constraints = local_command(["/usr/bin/openssl", "x509", "-in", public.name, "-noout",
+                                         "-ext", "basicConstraints"], "Cannot inspect CA constraints.")
+            require("CA:TRUE" in constraints, "Trust and chain CA certificates must have CA constraints.")
+            keys.append(local_command(["/usr/bin/openssl", "x509", "-in", public.name, "-noout", "-pubkey"],
+                                      "Cannot inspect a CA public key."))
+    return keys
+
+
+def certificate_bundle(install, snapshot):
+    """Validate explicitly named serving leaves, never a CA private key."""
+    data = read_yaml(install / "certificates.yml")
+    require(set(data) == {"trust", "services"} and isinstance(data["services"], list)
+            and data["services"], "certificates.yml requires trust and a nonempty services list.")
+    source = read_directory(install / "certificates")
+    files = snapshot / "certificate-files"
+    files.mkdir(mode=0o700)
+    paths = {}
+
+    def stage(name, private=False):
+        relative = certificate_path(name)
+        require(relative.suffix == (".key" if private else ".crt") and name not in paths,
+                "Certificate paths must be unique .crt and .key files.")
+        path = certificate_file(source, files, name, private=private)
+        if not private:
+            contents = path.read_text()
+            require(re.fullmatch(r"\s*(?:-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+"
+                                 r"-----END CERTIFICATE-----\s*)+", contents),
+                    "Public certificate files must contain only PEM certificates.")
+        paths[name] = {"path": name, "mode": "0600" if private else "0644",
+                       "checksum": hashlib.sha256(path.read_bytes()).hexdigest()}
+        return path
+
+    trust = stage(data["trust"])
+    anchor_keys = ca_public_keys(trust, snapshot)
+    for service in data["services"]:
+        require(isinstance(service, dict) and set(service) in (
+            {"certificate", "key", "endpoints"}, {"certificate", "key", "endpoints", "trust_copy"}),
+            "Each certificate service requires certificate, key and endpoints; trust_copy is optional.")
+        certificate = stage(service["certificate"])
+        key = stage(service["key"], private=True)
+        constraints = local_command(["/usr/bin/openssl", "x509", "-in", str(certificate), "-noout",
+                                     "-ext", "basicConstraints"], "Cannot inspect certificate constraints.")
+        require("CA:FALSE" in constraints and "CA:TRUE" not in constraints,
+                "Only non-CA serving certificate/private-key pairs may be transferred.")
+        pub = local_command(["/usr/bin/openssl", "x509", "-in", str(certificate), "-noout", "-pubkey"],
+                            "Cannot inspect the serving certificate public key.")
+        key_pub = local_command(["/usr/bin/openssl", "pkey", "-in", str(key), "-passin", "pass:", "-pubout"],
+                                "Cannot inspect the serving private key. Use a readable runtime key.")
+        require(pub == key_pub, "A serving certificate and private key do not correspond.")
+        require(key_pub not in anchor_keys + ca_public_keys(certificate, snapshot, skip_leaf=True),
+                "A serving key must not also be a CA signing key.")
+        names = service["endpoints"]
+        require(isinstance(names, list) and names and all(valid_host(name) for name in names),
+                "Declare the literal DNS names or IP addresses required by each serving certificate.")
+        san = local_command(["/usr/bin/openssl", "x509", "-in", str(certificate), "-noout",
+                             "-ext", "subjectAltName"], "Cannot inspect certificate SANs.")
+        require("X509v3 Subject Alternative Name" in san, "A serving certificate needs explicit SANs.")
+        identifiers = [part.strip() for part in san.splitlines()[-1].split(",")]
+        for name in names:
+            try:
+                address = ipaddress.ip_address(name)
+            except ValueError:
+                require(f"dns:{name.lower()}" in [part.lower() for part in identifiers],
+                        "A required DNS SAN is missing.")
+                option = "-verify_hostname"
+            else:
+                require(any(part.strip().startswith("IP Address:") and
+                            ipaddress.ip_address(part.strip().removeprefix("IP Address:")) == address
+                            for part in identifiers), "A required IP SAN is missing.")
+                option = "-verify_ip"
+            local_command(["/usr/bin/openssl", "verify", "-purpose", "sslserver", "-CAfile", str(trust),
+                           "-untrusted", str(certificate), option, name, str(certificate)],
+                          "Serving certificate chain, validity or endpoint verification failed.")
+        if "trust_copy" in service:
+            copy = stage(service["trust_copy"])
+            require(copy.read_bytes() == trust.read_bytes(), "Service trust copy differs from the approved anchor.")
+    return list(paths.values())
 
 
 def load_inventory(snapshot):
@@ -808,6 +1084,18 @@ class ActionModule(ActionBase):
                 effective = effective_ssh_settings(inventory["_meta"]["hostvars"], config)
                 destinations = resolve_destinations(hosts, effective)
                 trust = None
+                application = None
+                certificate_files = None
+                deployment = None
+                selected = set(item.strip() for item in requested.split(","))
+                if selected & APPLICATION_CAPABILITIES:
+                    require(list(hosts) == [target], "Application delivery requires one exact host alias.")
+                    application = application_selection(install, target)
+                    if {"application_certificates", "application_deploy"} & selected:
+                        certificate_files = certificate_bundle(install, snapshot)
+                    if {"application_initialize", "application_deploy"} & selected:
+                        deployment = application_deployment(application, install, snapshot,
+                            destinations[0]["addresses"], initialize="application_initialize" in selected)
                 if provision or preflight == "1":
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
@@ -848,6 +1136,12 @@ class ActionModule(ActionBase):
                         (approved_snapshot / "route.json").write_text(json.dumps({
                             "host": target, "route": effective[target], "destination": destinations[0],
                         }), encoding="utf-8")
+                        if certificate_files is not None:
+                            shutil.copytree(snapshot / "certificate-files", approved_snapshot / "certificate-files")
+                        if deployment is not None:
+                            for file in deployment["configuration"]:
+                                if "source" in file and (snapshot / file["source"]).is_file():
+                                    shutil.copy2(snapshot / file["source"], approved_snapshot / file["source"])
                 elif ssh_mode == "1":
                     trust = validate_ssh_trust(install, snapshot, destinations, effective)
             result.update(changed=False, selection={
@@ -856,6 +1150,9 @@ class ActionModule(ActionBase):
             })
             if trust is not None:
                 result["selection"]["ssh_trust"] = trust
+            if application is not None:
+                result["selection"]["application"] = {key: value for key, value in application.items()
+                                                        if key != "deployment"}
             if provision:
                 result["selection"].update(
                     capabilities=[capability], mode="check" if self._task.check_mode else "apply",
@@ -889,6 +1186,24 @@ class ActionModule(ActionBase):
                         docker_log_max_size_mb=hosts[target].get("sp_ops_docker_log_max_size_mb", 20),
                         docker_log_max_files=hosts[target].get("sp_ops_docker_log_max_files", 5),
                     )
+                elif capability in APPLICATION_CAPABILITIES:
+                    result["selection"].update(
+                        intended_change={
+                            "application_checkout": "Select the approved application revision.",
+                            "application_certificates": "Install the validated serving certificate files.",
+                            "application_initialize": "Initialize missing application settings without replacing credentials.",
+                            "application_deploy": "Run the approved application deployment commands and health checks.",
+                        }[capability],
+                        application_owner=effective[target].user,
+                    )
+                    if deployment is not None:
+                        result["deployment"] = deployment
+                    if certificate_files is not None:
+                        result["certificate_files"] = certificate_files
+                        result["certificate_directories"] = sorted({str(parent)
+                            for item in certificate_files for parent in Path(item["path"]).parents
+                            if str(parent) != "."}, key=lambda path: (path.count("/"), path))
+                        result["certificate_trust"] = certificate_files[0]["path"]
                 elif capability == "security_updates":
                     result["selection"]["intended_change"] = (
                         "Configure daily unattended security updates without automatic reboot."

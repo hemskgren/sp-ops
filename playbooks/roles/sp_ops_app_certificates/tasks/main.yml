@@ -1,0 +1,46 @@
+---
+- name: Inspect all approved certificate destinations
+  ansible.builtin.include_tasks: inspect.yml
+
+- name: Create private application certificate directories
+  ansible.builtin.file:
+    path: "{{ sp_ops_application.checkout }}/{{ item.item }}"
+    state: directory
+    owner: "{{ sp_ops_application_owner }}"
+    mode: "0700"
+  loop: "{{ sp_ops_app_certificates_directories.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+- name: Install only the validated serving certificate material
+  ansible.builtin.copy:
+    src: >-
+      {{ lookup('ansible.builtin.env', 'SP_OPS_RUN_DIR')
+         }}/provision/certificate-files/{{ item.path }}
+    dest: "{{ sp_ops_application.checkout }}/{{ item.path }}"
+    owner: "{{ sp_ops_application_owner }}"
+    mode: "{{ item.mode }}"
+    force: false
+  loop: "{{ sp_ops_certificate_files }}"
+  no_log: true
+  when: >-
+    not ansible_check_mode or
+    (sp_ops_app_certificates_directories.results
+     | selectattr('stat.exists', 'false')
+     | list | length == 0)
+
+- name: Independently verify certificate file hashes and permissions
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item.path }}"
+    follow: false
+    checksum_algorithm: sha256
+  register: sp_ops_app_certificates_verified
+  failed_when: >-
+    not sp_ops_app_certificates_verified.stat.isreg | default(false)
+    or sp_ops_app_certificates_verified.stat.checksum != item.checksum
+    or sp_ops_app_certificates_verified.stat.pw_name != sp_ops_application_owner
+    or sp_ops_app_certificates_verified.stat.mode != item.mode
+  loop: "{{ sp_ops_certificate_files }}"
+  no_log: true
+  when: not ansible_check_mode
