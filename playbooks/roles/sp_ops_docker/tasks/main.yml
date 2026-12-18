@@ -1,0 +1,247 @@
+---
+- name: Guard the selected container logging limits
+  ansible.builtin.assert:
+    that:
+      - sp_ops_docker_log_max_size_mb is integer
+      - sp_ops_docker_log_max_files is integer
+      - 1 <= sp_ops_docker_log_max_size_mb <= 2**31 - 1
+      - 1 <= sp_ops_docker_log_max_files <= 2**31 - 1
+
+- name: Require the independently applied host firewall
+  ansible.builtin.include_role:
+    name: sp_ops_firewall
+    tasks_from: verify.yml
+
+- name: Inspect conflicting container runtime packages
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, --show,
+           "--showformat=${db:Status-Status}", "{{ item }}"]
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_conflict
+  failed_when: >-
+    sp_ops_docker_conflict.rc not in [0, 1]
+    or sp_ops_docker_conflict.stdout == 'installed'
+  loop:
+    - docker.io
+    - docker-compose
+    - docker-compose-v2
+    - docker-doc
+    - podman
+    - podman-docker
+    - containerd
+    - runc
+
+- name: Inspect the existing Docker installation
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - /etc/docker/daemon.json
+    - /var/lib/docker
+    - /var/lib/containerd
+    - /etc/apt/preferences.d/zz-sp-ops-docker
+    - /etc/apt/sources.list.d/docker.sources
+  register: sp_ops_docker_existing
+
+- name: Refuse unmanaged adoption or redirected files
+  ansible.builtin.assert:
+    that:
+      - not item.stat.islnk | default(false)
+      - >-
+        not item.stat.exists
+        or sp_ops_docker_existing.results[3].stat.exists
+    fail_msg: Review and approve adoption of the existing Docker installation.
+  loop: "{{ sp_ops_docker_existing.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Inspect installed Docker package versions
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, --show,
+           "--showformat=${db:Status-Status} ${Version}", "{{ item.key }}"]
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_installed
+  failed_when: sp_ops_docker_installed.rc not in [0, 1]
+  loop: "{{ sp_ops_docker_versions | dict2items }}"
+
+- name: Reject installed packages without the managed version policy
+  ansible.builtin.assert:
+    that: >-
+      sp_ops_docker_existing.results[3].stat.exists
+      or (sp_ops_docker_installed.results
+          | selectattr('stdout', 'match', '^installed ')
+          | list | length == 0)
+    fail_msg: An unmanaged Docker package exists. Review adoption separately.
+
+- name: Reject unapproved Docker downgrades
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg, --compare-versions,
+           "{{ item.stdout.split()[1] }}", gt, "{{ item.item.value }}"]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_downgrade
+  failed_when: sp_ops_docker_downgrade.rc != 1
+  loop: "{{ sp_ops_docker_installed.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when: item.stdout is match('^installed ')
+
+- name: Inspect existing Docker service state
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, docker.service]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_service_before
+  failed_when: sp_ops_docker_service_before.rc not in [0, 3, 4]
+
+- name: Refuse existing explicit Docker group access
+  ansible.builtin.command:
+    argv: [/usr/bin/getent, group, docker]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_existing_group
+  failed_when: >-
+    sp_ops_docker_existing_group.rc not in [0, 2]
+    or (sp_ops_docker_existing_group.rc == 0
+        and sp_ops_docker_existing_group.stdout.split(':')[-1] != '')
+
+- name: Refuse existing Docker access for the administrative user
+  ansible.builtin.command:
+    argv: [/usr/bin/id, -Gn]
+  become: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_existing_user_groups
+  failed_when: "'docker' in sp_ops_docker_existing_user_groups.stdout.split()"
+
+- name: Require a quiescent installation for Docker provisioning
+  ansible.builtin.command:
+    argv: [/usr/bin/docker, --host, unix:///var/run/docker.sock, ps, -q]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_running
+  failed_when: >-
+    sp_ops_docker_running.rc != 0
+    or sp_ops_docker_running.stdout | trim | length != 0
+  when: sp_ops_docker_service_before.rc == 0
+
+- name: Ensure the scoped APT keyring directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the qualified Docker repository signing key
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    checksum: >-
+      sha256:1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570
+    owner: root
+    group: root
+    mode: "0644"
+  register: sp_ops_docker_key
+
+- name: Configure the official signed Docker stable repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/docker.sources
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      Types: deb
+      URIs: https://download.docker.com/linux/ubuntu
+      Suites: resolute
+      Components: stable
+      Architectures: amd64
+      Signed-By: /etc/apt/keyrings/docker.asc
+  register: sp_ops_docker_repository
+
+- name: Publish the reviewed package version preferences
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/zz-sp-ops-docker
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {% for name, version in sp_ops_docker_versions.items() %}
+      Package: {{ name }}
+      Pin: version {{ version }}
+      Pin-Priority: 1000
+
+      {% endfor %}
+      Package: {{ sp_ops_docker_versions.keys() | join(' ') }}
+      Pin: version *
+      Pin-Priority: -1
+  register: sp_ops_docker_preferences
+
+- name: Refresh signed APT metadata when repository or policy changes
+  ansible.builtin.apt:
+    update_cache: true
+  when:
+    - not ansible_check_mode
+    - >-
+      sp_ops_docker_key.changed or sp_ops_docker_repository.changed
+      or sp_ops_docker_preferences.changed
+      or (sp_ops_docker_installed.results
+          | rejectattr('stdout', 'match', '^installed ') | list | length > 0)
+
+- name: Preview the exact Docker package transaction
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/usr/bin/apt-get', '--simulate', '--no-remove',
+          '--no-install-recommends', 'install'] + sp_ops_docker_package_specs }}
+  check_mode: false
+  changed_when: false
+  register: sp_ops_docker_simulation
+  when: >-
+    not ansible_check_mode or sp_ops_docker_existing.results[4].stat.exists
+
+- name: Reject package removals and unrelated upgrades
+  ansible.builtin.assert:
+    that:
+      - >-
+        sp_ops_docker_simulation.stdout_lines
+        | select('match', '^Remv ') | list | length == 0
+      - >-
+        (sp_ops_docker_simulation.stdout
+        | regex_findall('(?m)^Inst ([^ ]+) [^ (]')
+        | difference(sp_ops_docker_versions.keys() | list) | length) == 0
+    fail_msg: Review unexpected Docker package changes before continuing.
+  when: not sp_ops_docker_simulation.skipped | default(false)
+
+- name: Report the approved package transaction
+  ansible.builtin.debug:
+    msg: >-
+      {{ sp_ops_docker_simulation.stdout_lines
+         | select('match', '^Inst |^Conf ') | list }}
+  when: not sp_ops_docker_simulation.skipped | default(false)
+
+- name: Report the first-install preview boundary
+  ansible.builtin.debug:
+    msg: >-
+      Exact package installation simulation requires the signed repository
+      metadata. Apply stages that metadata and checks the transaction before
+      installing packages.
+  when: ansible_check_mode and not sp_ops_docker_existing.results[4].stat.exists
+
+- name: Install the exact approved Docker packages without service startup
+  ansible.builtin.apt:
+    name: "{{ sp_ops_docker_package_specs }}"
+    state: present
+    install_recommends: false
+    fail_on_autoremove: true
+    allow_downgrade: false
+    policy_rc_d: 101
+  register: sp_ops_docker_packages
+  when: not sp_ops_docker_simulation.skipped | default(false)
+
+- name: Configure and verify the installed Docker daemon
+  ansible.builtin.include_tasks: configure.yml
+  when: not ansible_check_mode or sp_ops_docker_existing.results[3].stat.exists

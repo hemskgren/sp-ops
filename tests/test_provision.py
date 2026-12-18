@@ -5,6 +5,8 @@ import shutil
 import subprocess
 
 import pytest
+import yaml
+from ansible.template import Templar, trust_as_template
 
 from test_preflight import ansible_plugins, run_with_become_prompt, ssh_service  # noqa: F401
 from test_validation import ROOT, playbook_env, synthetic_installation, write
@@ -17,7 +19,8 @@ MAKE = ["make", "provision", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-0
     (["TARGET="], {}, "explicit ENV, INSTALLATION"),
     (["CAPABILITIES="], {"base": True}, "explicit ENV, INSTALLATION"),
     (["CAPABILITIES=missing"], {}, "Unknown, blank or duplicate"),
-    (["CAPABILITIES=docker"], {"docker": True}, "unavailable"),
+    (["CAPABILITIES=admin_access"], {"admin_access": True}, "unavailable"),
+    (["CAPABILITIES=docker"], {"docker": True}, "firewall capability"),
     ([], {}, "disabled in this installation"),
     (["TARGET=all"], {"base": True}, "Broad, empty and implicit targets"),
     (["TARGET=managed_hosts"], {"base": True}, "exact alias"),
@@ -39,6 +42,82 @@ def enable(inventory, policy):
     config = inventory / "group_vars/all.yml"
     with config.open("a") as stream:
         stream.write(f"sp_ops_capabilities: {str(policy).lower()}\n")
+
+
+def test_docker_version_and_logging_policy_renders(ansible_plugins):
+    role = ROOT / "playbooks/roles/sp_ops_docker/vars/main.yml"
+    policy = yaml.safe_load(role.read_text())
+    templar = Templar(variables={**policy, "sp_ops_docker_log_max_size_mb": 20,
+                                 "sp_ops_docker_log_max_files": 5})
+    specs = templar.template(trust_as_template(policy["sp_ops_docker_package_specs"]))
+    assert specs == [f"{name}={version}" for name, version in policy["sp_ops_docker_versions"].items()]
+    options = policy["sp_ops_docker_daemon_policy"]["log-opts"]
+    assert templar.template(trust_as_template(options["max-size"])) == "20m"
+    assert templar.template(trust_as_template(options["max-file"])) == "5"
+
+
+@pytest.mark.parametrize("routed, rejected", [("deny", False), ("disabled", False), ("allow", True)])
+def test_ufw_status_checks_routed_policy(ansible_plugins, routed, rejected):
+    tasks = yaml.safe_load((ROOT / "playbooks/roles/sp_ops_firewall/tasks/verify.yml").read_text())
+    result = {"rc": 0, "stdout": f"Status: active\nDefault: deny (incoming), allow (outgoing), {routed} (routed)"}
+    templar = Templar(variables={"sp_ops_firewall_effective": result})
+    assert templar.evaluate_conditional(trust_as_template(tasks[0]["failed_when"])) is rejected
+
+
+@pytest.mark.parametrize("prefix", ["ufw", "ufw6"])
+def test_ufw_retry_accepts_only_owned_rollback_state(ansible_plugins, prefix):
+    import base64
+
+    directory = ROOT / "playbooks/roles/sp_ops_firewall"
+    policy = yaml.safe_load((directory / "vars/main.yml").read_text())
+    task = next(t for t in yaml.safe_load((directory / "tasks/configure.yml").read_text())
+                if t["name"] == "Refuse existing kernel rules on an inactive firewall")
+    chains = ["after-forward", "after-input", "after-logging-forward", "after-logging-input",
+              "after-logging-output", "after-output", "before-forward", "before-input",
+              "before-logging-forward", "before-logging-input", "before-logging-output", "before-output",
+              "reject-forward", "reject-input", "reject-output", "track-forward", "track-input", "track-output"]
+    lines = ["*filter", ":INPUT ACCEPT [7:8]", ":FORWARD ACCEPT [0:0]", ":OUTPUT ACCEPT [9:10]",
+             ":DOCKER-USER - [0:0]"]
+    lines += [f":{prefix}-{chain} - [0:0]" for chain in chains]
+    for direction in ("INPUT", "FORWARD", "OUTPUT"):
+        for stage in ("before-logging", "before", "after", "after-logging", "reject", "track"):
+            lines.append(f"-A {direction} -j {prefix}-{stage}-{direction.lower()}")
+    lines += ["-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+              "-A DOCKER-USER -i docker0 -j RETURN", "-A DOCKER-USER -i br-+ -j RETURN",
+              "-A DOCKER-USER -j DROP", "COMMIT"]
+    for marker, extra, accepted in [(True, [], True), (False, [], False),
+                                    (True, ["-A INPUT -j ACCEPT"], False)]:
+        variables = {**policy, **task["vars"], "index": 0,
+                     "item": {"stdout_lines": lines[:-1] + extra + lines[-1:],
+                              "item": {"user_chain": prefix + "-user-input"}},
+                     "sp_ops_firewall_before": {"results": [{"content": base64.b64encode(
+                         b"# BEGIN SP-OPS Docker ingress" if marker else b"other").decode()}]}}
+        variables = {k: trust_as_template(v) if isinstance(v, str) else v for k, v in variables.items()}
+        templar = Templar(variables=variables)
+        assert templar.evaluate_conditional(trust_as_template(task["ansible.builtin.assert"]["that"])) is accepted
+
+
+@pytest.mark.parametrize("capability, transaction, accepted", [
+    ("firewall", "Inst ufw (0.36 Ubuntu [all])", True),
+    ("firewall", "Inst ufw [0.35] (0.36 Ubuntu [all])", False),
+    ("firewall", "Remv unrelated [1.0]", False),
+    ("docker", "Inst docker-ce [29.9] (29.10 Docker CE [amd64])", True),
+    ("docker", "Inst unrelated [1.0] (2.0 Ubuntu [amd64])", False),
+    ("docker", "Remv unrelated [1.0]", False),
+])
+def test_container_package_transaction_guards(ansible_plugins, capability, transaction, accepted):
+    role = ROOT / f"playbooks/roles/sp_ops_{capability}"
+    task = next(t for t in yaml.safe_load((role / "tasks/main.yml").read_text())
+                if t["name"].startswith("Reject package removals" if capability == "docker" else
+                                        "Reject removals"))
+    variables = {f"sp_ops_{capability}_simulation": {"stdout": transaction, "stdout_lines": [transaction]}}
+    if capability == "docker":
+        variables.update(yaml.safe_load((role / "vars/main.yml").read_text()))
+    conditions = task["ansible.builtin.assert"]["that"]
+    if isinstance(conditions, str):
+        conditions = [conditions]
+    templar = Templar(variables=variables)
+    assert all(templar.evaluate_conditional(trust_as_template(c)) for c in conditions) is accepted
 
 
 @pytest.mark.parametrize("case", [

@@ -1,0 +1,25 @@
+---
+sp_ops_docker_versions:
+  docker-ce: "5:29.10.2-1~ubuntu.26.04~resolute"
+  docker-ce-cli: "5:29.10.2-1~ubuntu.26.04~resolute"
+  containerd.io: "2.4.3-1~ubuntu.26.04~resolute"
+  docker-buildx-plugin: "0.39.1-1~ubuntu.26.04~resolute"
+  docker-compose-plugin: "5.8.1-1~ubuntu.26.04~resolute"
+sp_ops_docker_package_specs: >-
+  {{ sp_ops_docker_versions | dict2items
+     | map(attribute='key') | zip(sp_ops_docker_versions.values())
+     | map('join', '=') | list }}
+sp_ops_docker_daemon_policy:
+  firewall-backend: iptables
+  iptables: true
+  ip6tables: true
+  allow-direct-routing: false
+  ip: 127.0.0.1
+  default-network-opts:
+    bridge:
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"
+  log-driver: local
+  log-opts:
+    max-size: "{{ sp_ops_docker_log_max_size_mb | string }}m"
+    max-file: "{{ sp_ops_docker_log_max_files | string }}"
+    compress: "true"

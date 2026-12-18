@@ -6,7 +6,7 @@ and a project-local Python environment managed by uv.
 
 **Current scope — local configuration and SSH trust validation, read-only
 host preflight, and opt-in base, time, host DNS caching, security updates
-and host logging provisioning.**
+host logging, firewall and Docker provisioning.**
 Ubuntu 26.04.1 LTS amd64 is the initial managed platform. Live base
 provisioning and DNS caching qualification remain pending.
 
@@ -38,6 +38,7 @@ Review the [Chrony source staging workflow](docs/time-synchronization.md)
 before approving a time policy change.
 Review [host DNS caching](docs/dns-caching.md) before approving resolver policy.
 Review [security updates and host logging](docs/updates-logging.md) before approving those policies.
+Review [host firewall and Docker](docs/docker-firewall.md) before approving container infrastructure.
 
 ## Guide
 

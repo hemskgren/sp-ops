@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Added opt-in UFW host and Docker ingress protection, reviewed Docker
+  package versions, local-only daemon access and bounded container logs.
+
 - Added independent opt-in Ubuntu unattended security updates without
   automatic machine reboot and bounded persistent journald storage.
 

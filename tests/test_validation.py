@@ -201,7 +201,7 @@ def test_target_is_exact(target):
 
 @pytest.mark.parametrize(("policy", "requested", "message"), [
     ({}, "docker", "disabled"),
-    ({"docker": True}, "docker", "unavailable"),
+    ({"admin_access": True}, "admin_access", "unavailable"),
     ({"docker": False}, "docker", "disabled"),
     ({}, "dns_caching", "disabled"),
     ({}, "security_updates", "disabled"),
@@ -239,6 +239,33 @@ def test_security_updates_and_logging_are_independent():
         other = "logging" if capability == "security_updates" else "security_updates"
         with pytest.raises(validation.InvalidConfiguration, match="disabled"):
             validation.validate_policy(policy, "lab", "example-a", other)
+
+
+def test_docker_requires_enabled_firewall():
+    values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
+              "sp_ops_installation": "example-a",
+              "sp_ops_capabilities": {"docker": True}}
+    with pytest.raises(validation.InvalidConfiguration, match="firewall"):
+        validation.validate_policy(values, "lab", "example-a", "docker")
+    values["sp_ops_capabilities"]["firewall"] = True
+    with pytest.raises(validation.InvalidConfiguration, match="all-source SSH ingress"):
+        validation.validate_policy(values, "lab", "example-a", "docker")
+    values["sp_ops_firewall_allow_ssh_from_anywhere"] = True
+    assert validation.validate_policy(values, "lab", "example-a", "docker")
+    values["sp_ops_capabilities"]["docker"] = False
+    assert validation.validate_policy(values, "lab", "example-a", "firewall")
+
+
+@pytest.mark.parametrize("key", ["sp_ops_docker_log_max_size_mb", "sp_ops_docker_log_max_files"])
+@pytest.mark.parametrize("limit", [0, -1, True, 20.0, "20", 2**31])
+def test_docker_log_limits_require_positive_integers(key, limit):
+    values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
+              "sp_ops_installation": "example-a",
+              "sp_ops_capabilities": {"docker": True, "firewall": True},
+              "sp_ops_firewall_allow_ssh_from_anywhere": True,
+              key: limit}
+    with pytest.raises(validation.InvalidConfiguration, match="positive integer"):
+        validation.validate_policy(values, "lab", "example-a", "docker")
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 256.0, "256", 2**43])

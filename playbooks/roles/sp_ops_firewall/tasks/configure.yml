@@ -1,0 +1,185 @@
+---
+- name: Check that the selected SSH port is listening
+  ansible.builtin.command:
+    argv: [/usr/bin/ss, -H, -ltn, sport, '=',
+           ":{{ sp_ops_management_ssh_port }}"]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_firewall_ssh_listener
+  failed_when: sp_ops_firewall_ssh_listener.stdout | trim | length == 0
+
+- name: Read UFW's current status
+  ansible.builtin.command:
+    argv: [/usr/sbin/ufw, status, verbose]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_firewall_status
+
+- name: Read UFW default settings
+  ansible.builtin.slurp:
+    src: /etc/default/ufw
+  register: sp_ops_firewall_defaults
+
+- name: Require compatible UFW host policy defaults
+  ansible.builtin.assert:
+    that: >-
+      ['IPV6=yes', 'MANAGE_BUILTINS=no', 'DEFAULT_INPUT_POLICY="DROP"',
+       'DEFAULT_OUTPUT_POLICY="ACCEPT"', 'DEFAULT_FORWARD_POLICY="DROP"']
+      | difference((sp_ops_firewall_defaults.content | b64decode).splitlines())
+      | length == 0
+    fail_msg: Review existing UFW defaults before adopting the firewall.
+
+- name: Read existing before rules for ownership
+  ansible.builtin.slurp:
+    src: "{{ item.rules }}"
+  loop: "{{ sp_ops_firewall_families }}"
+  register: sp_ops_firewall_before
+
+- name: Require managed rule files before adopting an active firewall
+  ansible.builtin.assert:
+    that:
+      - >-
+        'Status: inactive' in sp_ops_firewall_status.stdout
+        or '# BEGIN SP-OPS Docker ingress' in (item.content | b64decode)
+    fail_msg: An active unmanaged firewall requires separate adoption approval.
+  loop: "{{ sp_ops_firewall_before.results }}"
+  loop_control:
+    label: "{{ item.item.rules }}"
+
+- name: Verify the prior managed firewall before modifying it
+  ansible.builtin.include_tasks: verify.yml
+  when: "'Status: active' in sp_ops_firewall_status.stdout"
+
+- name: Read existing kernel rules before first activation
+  ansible.builtin.command:
+    argv: ["{{ item.binary }}-save"]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_firewall_kernel_rules
+  loop: "{{ sp_ops_firewall_families }}"
+  when: "'Status: inactive' in sp_ops_firewall_status.stdout"
+
+- name: Refuse existing kernel rules on an inactive firewall
+  ansible.builtin.assert:
+    that: >-
+      (item.stdout_lines
+       | select('match',
+         '^-A |^:(?!INPUT |OUTPUT |FORWARD |PREROUTING |POSTROUTING )'
+         ~ '|^:[A-Za-z0-9_-]+ (DROP|REJECT)') | list | length == 0)
+      or ('# BEGIN SP-OPS Docker ingress' in
+          (sp_ops_firewall_before.results[index].content | b64decode)
+          and normalized_rules == rollback_rules.splitlines())
+    fail_msg: Existing firewall rules require separate adoption approval.
+  loop: "{{ sp_ops_firewall_kernel_rules.results }}"
+  when: not item.skipped | default(false)
+  loop_control:
+    label: "{{ item.item.binary }}"
+    index_var: index
+  vars:
+    prefix: "{{ item.item.user_chain.split('-')[0] }}"
+    normalized_rules: >-
+      {{ item.stdout_lines | reject('match', '^#')
+         | map('regex_replace', '[0-9]+:[0-9]+]$', '0:0]') | list }}
+    rollback_rules: |
+      *filter
+      :INPUT ACCEPT [0:0]
+      :FORWARD ACCEPT [0:0]
+      :OUTPUT ACCEPT [0:0]
+      :DOCKER-USER - [0:0]
+      {% for chain in sp_ops_firewall_rollback_chains | sort %}
+      :{{ prefix }}-{{ chain }} - [0:0]
+      {% endfor %}
+      {% for direction in ['INPUT', 'FORWARD', 'OUTPUT'] %}
+      {% for stage in sp_ops_firewall_rollback_stages %}
+      -A {{ direction }} -j {{ prefix }}-{{ stage }}-{{ direction | lower }}
+      {% endfor %}
+      {% endfor %}
+      {% for rule in sp_ops_firewall_chain[1:] %}
+      {{ rule }}
+      {% endfor %}
+      COMMIT
+
+- name: Stage Docker user-chain ingress guard for both IP families
+  ansible.builtin.blockinfile:
+    path: "{{ item.rules }}"
+    insertafter: '^\*filter$'
+    marker: '# {mark} SP-OPS Docker ingress'
+    block: |
+      :DOCKER-USER - [0:0]
+      {% for rule in sp_ops_firewall_chain[1:] %}
+      {{ rule }}
+      {% endfor %}
+  loop: "{{ sp_ops_firewall_families }}"
+  register: sp_ops_firewall_rules
+
+- name: Establish the inspected SSH port allowance in UFW
+  ansible.builtin.command:
+    argv: [/usr/sbin/ufw, allow, "{{ sp_ops_management_ssh_port }}/tcp"]
+  environment:
+    LC_ALL: C
+  register: sp_ops_firewall_ssh_rule
+  changed_when: "'Rule added' in sp_ops_firewall_ssh_rule.stdout"
+  when: not ansible_check_mode
+
+- name: Read the staged SSH rules for both families
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop: [/etc/ufw/user.rules, /etc/ufw/user6.rules]
+  register: sp_ops_firewall_user_rules
+  when: not ansible_check_mode
+
+- name: Require staged IPv4 and IPv6 SSH protection
+  ansible.builtin.assert:
+    that:
+      - >-
+        ('-A ' ~ item.user_chain ~ ' -p tcp --dport ' ~
+        sp_ops_management_ssh_port ~ ' -j ACCEPT')
+        in (sp_ops_firewall_user_rules.results[index].content | b64decode)
+  loop: "{{ sp_ops_firewall_families }}"
+  loop_control:
+    index_var: index
+  when: not ansible_check_mode
+
+- name: Preview the native UFW activation
+  ansible.builtin.command:
+    argv: [/usr/sbin/ufw, --dry-run, enable]
+  check_mode: false
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Arm and apply the first firewall activation
+  when: >-
+    not ansible_check_mode
+    and 'Status: inactive' in sp_ops_firewall_status.stdout
+  block:
+    - name: Arm temporary recovery before enabling the firewall
+      ansible.builtin.command:
+        argv: [/usr/bin/systemd-run, --collect, --unit=sp-ops-firewall-recovery,
+               --on-active=3m, /usr/sbin/ufw, --force, disable]
+      changed_when: true
+
+    - name: Enable the staged UFW policy
+      ansible.builtin.command:
+        argv: [/usr/sbin/ufw, --force, enable]
+      changed_when: true
+
+    - name: Verify the active firewall over a fresh guarded connection
+      ansible.builtin.include_tasks: verify.yml
+
+    - name: Cancel the recovery timer after successful verification
+      ansible.builtin.systemd_service:
+        name: sp-ops-firewall-recovery.timer
+        state: stopped
+
+- name: Reload UFW only if managed forwarding rules changed
+  ansible.builtin.command:
+    argv: [/usr/sbin/ufw, reload]
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - "'Status: active' in sp_ops_firewall_status.stdout"
+    - sp_ops_firewall_rules.changed
+
+- name: Independently verify the applied firewall policy
+  ansible.builtin.include_tasks: verify.yml
+  when: not ansible_check_mode

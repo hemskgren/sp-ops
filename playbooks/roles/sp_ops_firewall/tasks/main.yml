@@ -1,0 +1,56 @@
+---
+- name: Require explicit installation approval for all-source SSH ingress
+  ansible.builtin.assert:
+    that: sp_ops_firewall_allow_ssh_from_anywhere is sameas true
+
+- name: Inspect Ubuntu firewall package state
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, --show, "--showformat=${db:Status-Status}", ufw]
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  failed_when: sp_ops_firewall_package.rc not in [0, 1]
+  register: sp_ops_firewall_package
+
+- name: Simulate the UFW package transaction
+  ansible.builtin.command:
+    argv: [/usr/bin/apt-get, --simulate, --no-remove,
+           --no-install-recommends, install, ufw]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_firewall_simulation
+  when: sp_ops_firewall_package.stdout != 'installed'
+
+- name: Reject removals or existing package upgrades
+  ansible.builtin.assert:
+    that: >-
+      sp_ops_firewall_simulation.stdout_lines
+      | select('match', '^Remv |^Inst [^ ]+ [^ (]') | list | length == 0
+    fail_msg: Review the proposed UFW package changes before proceeding.
+  when: sp_ops_firewall_package.stdout != 'installed'
+
+- name: Report the approved firewall package transaction
+  ansible.builtin.debug:
+    msg: >-
+      {{ sp_ops_firewall_simulation.stdout_lines
+         | select('match', '^Inst |^Conf ') | list }}
+  when: sp_ops_firewall_package.stdout != 'installed'
+
+- name: Install Ubuntu UFW without starting services
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+    install_recommends: false
+    fail_on_autoremove: true
+    policy_rc_d: 101
+
+- name: Configure the prepared host firewall
+  ansible.builtin.include_tasks: configure.yml
+  when: not ansible_check_mode or sp_ops_firewall_package.stdout == 'installed'
+
+- name: Report first-install check mode limits
+  ansible.builtin.debug:
+    msg: >-
+      Previewed the UFW package transaction. Rules and SSH protection are
+      inspected after installation and before enabling enforcement.
+  when: ansible_check_mode and sp_ops_firewall_package.stdout != 'installed'
