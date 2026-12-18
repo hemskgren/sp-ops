@@ -56,6 +56,14 @@ def test_docker_version_and_logging_policy_renders(ansible_plugins):
     assert templar.template(trust_as_template(options["max-file"])) == "5"
 
 
+@pytest.mark.parametrize("routed, rejected", [("deny", False), ("disabled", False), ("allow", True)])
+def test_ufw_status_checks_routed_policy(ansible_plugins, routed, rejected):
+    tasks = yaml.safe_load((ROOT / "playbooks/roles/sp_ops_firewall/tasks/verify.yml").read_text())
+    result = {"rc": 0, "stdout": f"Status: active\nDefault: deny (incoming), allow (outgoing), {routed} (routed)"}
+    templar = Templar(variables={"sp_ops_firewall_effective": result})
+    assert templar.evaluate_conditional(trust_as_template(tasks[0]["failed_when"])) is rejected
+
+
 @pytest.mark.parametrize("case", [
     "base-apply", "base-interactive", "base-root", "base-plan-reject", "base-route-drift", "base-no-python",
 ])

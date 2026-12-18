@@ -8,8 +8,22 @@
   failed_when: >-
     sp_ops_firewall_effective.rc != 0
     or 'Status: active' not in sp_ops_firewall_effective.stdout
-    or 'deny (incoming), allow (outgoing), deny (routed)'
-       not in sp_ops_firewall_effective.stdout
+    or ('deny (incoming), allow (outgoing), deny (routed)'
+        not in sp_ops_firewall_effective.stdout
+        and 'deny (incoming), allow (outgoing), disabled (routed)'
+        not in sp_ops_firewall_effective.stdout)
+
+- name: Verify the kernel default forwarding policy in both families
+  ansible.builtin.command:
+    argv: ["{{ item.binary }}", -S, FORWARD]
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_firewall_families }}"
+  register: sp_ops_firewall_kernel_forward_policy
+  failed_when: >-
+    sp_ops_firewall_kernel_forward_policy.rc != 0
+    or '-P FORWARD DROP' not in
+       sp_ops_firewall_kernel_forward_policy.stdout_lines
 
 - name: Verify UFW startup is enabled
   ansible.builtin.command:
