@@ -30,9 +30,9 @@ CAPABILITIES = {
     "admin_access": False,
     "ssh_hardening": False,
     "firewall": False,
-    "security_updates": False,
+    "security_updates": True,
     "time_sync": True,
-    "logging": False,
+    "logging": True,
     "docker": False,
     "dns_caching": True,
 }
@@ -40,7 +40,7 @@ IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
     "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_policy",
     "sp_ops_ntp_servers", "sp_ops_ntp_pools",
-    "sp_ops_dns_stale_retention_seconds",
+    "sp_ops_dns_stale_retention_seconds", "sp_ops_journal_max_use_mb",
 }
 CONNECTION_KEYS = {"ansible_host", "ansible_connection", "ansible_port", "ansible_user"}
 ENV_KEYS = {"SP_OPS_LOCAL", "SP_OPS_DEFAULT_ENV", "SP_OPS_DEFAULT_INSTALLATION"}
@@ -257,6 +257,10 @@ def validate_policy(values, environment, installation, requested):
         retention = values.get("sp_ops_dns_stale_retention_seconds", 0)
         require(type(retention) is int and 0 <= retention <= 3600,
                 "sp_ops_dns_stale_retention_seconds must be an integer from 0 through 3600.")
+    if "logging" in selected:
+        journal_limit = values.get("sp_ops_journal_max_use_mb", 256)
+        require(type(journal_limit) is int and 1 <= journal_limit <= 2**43 - 1,
+                "sp_ops_journal_max_use_mb must be a positive integer in MiB within systemd's byte range.")
     ntp_policy = values.get("sp_ops_ntp_policy", "preserve")
     require(ntp_policy in ("preserve", "provider", "explicit"),
             "sp_ops_ntp_policy must be preserve, provider or explicit.")
@@ -793,8 +797,8 @@ class ActionModule(ActionBase):
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
                         capability = requested.strip()
-                        require(capability in {"base", "time_sync", "dns_caching"},
-                                "Select one capability: base, time_sync or dns_caching.")
+                        require(capability in CAPABILITIES and CAPABILITIES[capability],
+                                "Select one available capability.")
                         if dns_qualification:
                             require(capability == "dns_caching",
                                     "DNS qualification requires CAPABILITIES=dns_caching.")
@@ -857,6 +861,15 @@ class ActionModule(ActionBase):
                         ntp_servers=hosts[target].get("sp_ops_ntp_servers", []),
                         ntp_pools=hosts[target].get("sp_ops_ntp_pools", []),
                         time_action=time_action,
+                    )
+                elif capability == "security_updates":
+                    result["selection"]["intended_change"] = (
+                        "Configure daily unattended security updates without automatic reboot."
+                    )
+                elif capability == "logging":
+                    result["selection"].update(
+                        intended_change="Configure bounded persistent systemd journal storage.",
+                        journal_max_use_mb=hosts[target].get("sp_ops_journal_max_use_mb", 256),
                     )
                 elif capability == "dns_caching":
                     result["selection"].update(

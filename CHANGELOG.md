@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Added independent opt-in Ubuntu unattended security updates without
+  automatic machine reboot and bounded persistent journald storage.
+
 - Added opt-in systemd-resolved host DNS caching without replacing DHCP,
   upstream, per-link or split-DNS settings. Stale retention is disabled by
   default and is separately configurable.

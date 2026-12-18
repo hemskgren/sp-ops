@@ -1,0 +1,184 @@
+---
+- name: Require Ubuntu unattended-upgrades already installed
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/dpkg-query
+      - --show
+      - "--showformat=${db:Status-Status}"
+      - unattended-upgrades
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_security_updates_package
+  failed_when: >-
+    sp_ops_security_updates_package.rc != 0
+    or sp_ops_security_updates_package.stdout != 'installed'
+
+- name: Require existing enabled APT timers
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-enabled, "{{ item }}"]
+  check_mode: false
+  changed_when: false
+  loop: [apt-daily.timer, apt-daily-upgrade.timer]
+
+- name: Require existing active APT timers
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, "{{ item }}"]
+  check_mode: false
+  changed_when: false
+  loop: [apt-daily.timer, apt-daily-upgrade.timer]
+
+- name: Read current APT configuration
+  ansible.builtin.command:
+    argv: [/usr/bin/apt-config, dump]
+  check_mode: false
+  changed_when: false
+  no_log: true
+  register: sp_ops_security_updates_before
+
+- name: Require the supported Ubuntu security source policy
+  ansible.builtin.assert:
+    that:
+      - >-
+        "${distro_id}:${distro_codename}-security"
+        in sp_ops_security_updates_origins
+      - >-
+        sp_ops_security_updates_origins
+        | difference(sp_ops_security_updates_supported_origins)
+        | length == 0
+      - >-
+        sp_ops_security_updates_before.stdout_lines
+        | select('match', '^Unattended-Upgrade::Origins-Pattern:: ')
+        | list | length == 0
+    fail_msg: >-
+      Review the existing unattended-upgrades origins before adopting the
+      Ubuntu security policy. Additional origins and provider-managed
+      origin patterns require explicit review.
+  vars:
+    sp_ops_security_updates_origins: >-
+      {{ sp_ops_security_updates_before.stdout_lines
+         | select('match', '^Unattended-Upgrade::Allowed-Origins:: ')
+         | map('regex_replace', '^Unattended-Upgrade::Allowed-Origins:: ', '')
+         | map('regex_replace', '^"|";$', '')
+         | list }}
+    sp_ops_security_updates_supported_origins:
+      - "${distro_id}:${distro_codename}"
+      - "${distro_id}:${distro_codename}-security"
+      - "${distro_id}ESMApps:${distro_codename}-apps-security"
+      - "${distro_id}ESM:${distro_codename}-infra-security"
+
+- name: Inspect the managed unattended-upgrades drop-in
+  ansible.builtin.stat:
+    path: /etc/apt/apt.conf.d/zz-sp-ops-security-updates
+    follow: false
+  register: sp_ops_security_updates_previous_file
+
+- name: Refuse unsafe existing managed policy files
+  ansible.builtin.assert:
+    that:
+      - >-
+        not sp_ops_security_updates_previous_file.stat.exists
+        or (sp_ops_security_updates_previous_file.stat.isreg
+            and sp_ops_security_updates_previous_file.stat.uid == 0
+            and not sp_ops_security_updates_previous_file.stat.wgrp
+            and not sp_ops_security_updates_previous_file.stat.woth)
+    fail_msg: Review the existing SP-OPS APT drop-in before applying changes.
+
+- name: Preserve the previous managed policy
+  ansible.builtin.slurp:
+    src: /etc/apt/apt.conf.d/zz-sp-ops-security-updates
+  register: sp_ops_security_updates_previous
+  when: sp_ops_security_updates_previous_file.stat.exists
+
+- name: Apply and verify unattended security update policy
+  block:
+    - name: Publish the daily security update policy without automatic reboot
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/zz-sp-ops-security-updates
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          APT::Periodic::Enable "1";
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+          Unattended-Upgrade::Automatic-Reboot "false";
+      register: sp_ops_security_updates_policy
+
+    - name: Read the effective APT policy
+      ansible.builtin.command:
+        argv: [/usr/bin/apt-config, dump]
+      check_mode: false
+      changed_when: false
+      no_log: true
+      register: sp_ops_security_updates_after
+      when: not ansible_check_mode
+
+    - name: Verify the selected settings and preserved update origins
+      ansible.builtin.assert:
+        that:
+          - >-
+            'APT::Periodic::Enable "1";'
+            in sp_ops_security_updates_after.stdout_lines
+          - >-
+            'APT::Periodic::Update-Package-Lists "1";'
+            in sp_ops_security_updates_after.stdout_lines
+          - >-
+            'APT::Periodic::Unattended-Upgrade "1";'
+            in sp_ops_security_updates_after.stdout_lines
+          - >-
+            'Unattended-Upgrade::Automatic-Reboot "false";'
+            in sp_ops_security_updates_after.stdout_lines
+          - >-
+            (sp_ops_security_updates_after.stdout_lines
+            | select('match', sp_ops_security_updates_origin_prefix)
+            | list) ==
+            (sp_ops_security_updates_before.stdout_lines
+            | select('match', sp_ops_security_updates_origin_prefix)
+            | list)
+        fail_msg: The effective APT policy does not match the approved settings.
+      vars:
+        sp_ops_security_updates_origin_prefix: >-
+          ^Unattended-Upgrade::(Allowed-Origins|Origins-Pattern)
+      when: not ansible_check_mode
+
+  rescue:
+    - name: Restore the previous SP-OPS unattended policy
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/zz-sp-ops-security-updates
+        owner: "{{ sp_ops_security_updates_previous_file.stat.uid }}"
+        group: "{{ sp_ops_security_updates_previous_file.stat.gid }}"
+        mode: "{{ sp_ops_security_updates_previous_file.stat.mode }}"
+        content: "{{ sp_ops_security_updates_previous.content | b64decode }}"
+      when:
+        - sp_ops_security_updates_previous_file.stat.exists
+        - sp_ops_security_updates_policy.changed | default(false)
+        - not ansible_check_mode
+
+    - name: Remove the new SP-OPS policy after failed verification
+      ansible.builtin.file:
+        path: /etc/apt/apt.conf.d/zz-sp-ops-security-updates
+        state: absent
+      when:
+        - not sp_ops_security_updates_previous_file.stat.exists
+        - sp_ops_security_updates_policy.changed | default(false)
+        - not ansible_check_mode
+
+    - name: Report unsuccessful security update policy
+      ansible.builtin.fail:
+        msg: >-
+          Security update policy failed verification.
+          Review effective APT settings.
+
+- name: Check whether Ubuntu requires a reboot
+  ansible.builtin.stat:
+    path: /run/reboot-required
+  register: sp_ops_security_updates_reboot
+
+- name: Report security update policy and pending reboot
+  ansible.builtin.debug:
+    msg:
+      daily_security_updates: >-
+        {{ 'preview' if ansible_check_mode else 'enabled' }}
+      automatic_reboot: false
+      reboot_required: "{{ sp_ops_security_updates_reboot.stat.exists }}"

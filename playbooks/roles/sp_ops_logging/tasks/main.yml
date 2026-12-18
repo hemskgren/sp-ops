@@ -1,0 +1,183 @@
+---
+- name: Guard the selected journal limit
+  ansible.builtin.assert:
+    that:
+      - sp_ops_journal_max_use_mb is integer
+      - 1 <= sp_ops_journal_max_use_mb <= 2**43 - 1
+
+- name: Require existing active journald with reload support
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, show, systemd-journald.service,
+           -p, ActiveState, -p, CanReload]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_logging_service
+  failed_when: >-
+    sp_ops_logging_service.rc != 0
+    or 'ActiveState=active' not in sp_ops_logging_service.stdout_lines
+    or 'CanReload=yes' not in sp_ops_logging_service.stdout_lines
+
+- name: Read current merged journald configuration
+  ansible.builtin.command:
+    argv: [/usr/bin/systemd-analyze, cat-config, systemd/journald.conf]
+  check_mode: false
+  changed_when: false
+  register: sp_ops_logging_before
+
+- name: Inspect the managed journal drop-in
+  ansible.builtin.stat:
+    path: /etc/systemd/journald.conf.d/zz-sp-ops.conf
+    follow: false
+  register: sp_ops_logging_previous_file
+
+- name: Refuse unsafe or conflicting existing journal policy
+  ansible.builtin.assert:
+    that:
+      - >-
+        not sp_ops_logging_previous_file.stat.exists
+        or (sp_ops_logging_previous_file.stat.isreg
+            and sp_ops_logging_previous_file.stat.uid == 0
+            and not sp_ops_logging_previous_file.stat.wgrp
+            and not sp_ops_logging_previous_file.stat.woth)
+      - >-
+        sp_ops_logging_previous_file.stat.exists
+        or (sp_ops_logging_before.stdout
+            | regex_findall('(?m)^\\s*Storage\\s*=\\s*(\\S+)\\s*$')
+            | last | default('auto')) in ['auto', 'persistent']
+      - >-
+        sp_ops_logging_previous_file.stat.exists
+        or (sp_ops_logging_before.stdout
+            | regex_findall('(?m)^\\s*SystemMaxUse\\s*=\\s*(\\S+)\\s*$')
+            | last | default(sp_ops_journal_max_use_mb | string ~ 'M'))
+            == sp_ops_journal_max_use_mb | string ~ 'M'
+    fail_msg: Review the existing journal storage policy before adoption.
+
+- name: Ensure the journald configuration drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Preserve the previous managed journal policy
+  ansible.builtin.slurp:
+    src: /etc/systemd/journald.conf.d/zz-sp-ops.conf
+  register: sp_ops_logging_previous
+  when: sp_ops_logging_previous_file.stat.exists
+
+- name: Apply and verify bounded persistent journald policy
+  block:
+    - name: Write the selected persistent journal policy
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/zz-sp-ops.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Journal]
+          Storage=persistent
+          SystemMaxUse={{ sp_ops_journal_max_use_mb }}M
+      register: sp_ops_logging_policy
+
+    - name: Read effective journal settings before reload
+      ansible.builtin.command:
+        argv: [/usr/bin/systemd-analyze, cat-config, systemd/journald.conf]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_logging_after
+      when: not ansible_check_mode
+
+    - name: Require effective persistent storage and the selected limit
+      ansible.builtin.assert:
+        that:
+          - >-
+            (sp_ops_logging_after.stdout
+             | regex_findall('(?m)^\\s*Storage\\s*=\\s*(\\S+)\\s*$')
+             | last | default('')) == 'persistent'
+          - >-
+            (sp_ops_logging_after.stdout
+             | regex_findall('(?m)^\\s*SystemMaxUse\\s*=\\s*(\\S+)\\s*$')
+             | last | default('')) == sp_ops_journal_max_use_mb | string ~ 'M'
+        fail_msg: >-
+          The merged journal configuration does not match the selected policy.
+      when: not ansible_check_mode
+
+    - name: Reload journald only after a policy change
+      ansible.builtin.systemd_service:
+        name: systemd-journald.service
+        state: reloaded
+      register: sp_ops_logging_reloaded
+      when: not ansible_check_mode and sp_ops_logging_policy.changed
+
+    - name: Switch to persistent journal storage if needed
+      ansible.builtin.command:
+        argv: [/usr/bin/journalctl, --flush]
+      changed_when: true
+      when: not ansible_check_mode and sp_ops_logging_policy.changed
+
+    - name: Verify that persistent journal files exist
+      ansible.builtin.find:
+        paths: /var/log/journal
+        patterns: '*.journal'
+        recurse: true
+        file_type: file
+      register: sp_ops_logging_files
+      when: not ansible_check_mode
+
+    - name: Require persistent journal storage
+      ansible.builtin.assert:
+        that: sp_ops_logging_files.matched > 0
+      when: not ansible_check_mode
+
+  rescue:
+    - name: Restore the previous SP-OPS journal policy
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/zz-sp-ops.conf
+        owner: "{{ sp_ops_logging_previous_file.stat.uid }}"
+        group: "{{ sp_ops_logging_previous_file.stat.gid }}"
+        mode: "{{ sp_ops_logging_previous_file.stat.mode }}"
+        content: "{{ sp_ops_logging_previous.content | b64decode }}"
+      when:
+        - sp_ops_logging_previous_file.stat.exists
+        - sp_ops_logging_policy.changed | default(false)
+        - not ansible_check_mode
+
+    - name: Remove the new SP-OPS journal policy after a failure
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d/zz-sp-ops.conf
+        state: absent
+      when:
+        - not sp_ops_logging_previous_file.stat.exists
+        - sp_ops_logging_policy.changed | default(false)
+        - not ansible_check_mode
+
+    - name: Reload the restored journal policy if reload was attempted
+      ansible.builtin.systemd_service:
+        name: systemd-journald.service
+        state: reloaded
+      when:
+        - not ansible_check_mode
+        - sp_ops_logging_reloaded is defined
+        - not sp_ops_logging_reloaded.skipped | default(false)
+
+    - name: Report unsuccessful journal policy
+      ansible.builtin.fail:
+        msg: >-
+          Journal policy failed verification.
+          Review effective journald settings.
+
+- name: Read current journal disk usage
+  ansible.builtin.command:
+    argv: [/usr/bin/journalctl, --disk-usage]
+  changed_when: false
+  check_mode: false
+  register: sp_ops_logging_usage
+
+- name: Report journal policy and measured storage
+  ansible.builtin.debug:
+    msg:
+      persistent_storage: >-
+        {{ 'preview' if ansible_check_mode else 'verified' }}
+      system_max_use_mb: "{{ sp_ops_journal_max_use_mb }}"
+      disk_usage: "{{ sp_ops_logging_usage.stdout }}"

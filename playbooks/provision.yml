@@ -32,6 +32,8 @@
           {{ sp_ops_plan.selection.time_action | default('verify') }}
         sp_ops_dns_stale_retention_seconds: >-
           {{ sp_ops_plan.selection.dns_stale_retention_seconds | default(0) }}
+        sp_ops_journal_max_use_mb: >-
+          {{ sp_ops_plan.selection.journal_max_use_mb | default(256) }}
       changed_when: false
 
 - name: Provision the selected capability
@@ -61,3 +63,13 @@
       ansible.builtin.include_role:
         name: sp_ops_dns_caching
       when: sp_ops_selected_capability == 'dns_caching'
+
+    - name: Run the selected security updates role
+      ansible.builtin.include_role:
+        name: sp_ops_security_updates
+      when: sp_ops_selected_capability == 'security_updates'
+
+    - name: Run the selected host logging role
+      ansible.builtin.include_role:
+        name: sp_ops_logging
+      when: sp_ops_selected_capability == 'logging'
