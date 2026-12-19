@@ -219,19 +219,19 @@ inspects the remote checkout; absent directories are planned without writing
 them. Apply verifies installed file hashes and ownership. Offline checks and
 focused synthetic tests do not establish live deployment qualification.
 
-## Application backup and recovery
+## Application database and broker backup
 
-The initial OPS-004 implementation separates `backup_create`, `backup_store`
-and `backup_restore`. Enable and select each independently. It covers the
-approved application's ordinary local Docker named volumes and explicitly
-selected checkout-relative runtime files. It does not back up the entire
-controller, issue certificates, change router or host settings, or start a
-restored application. A separately managed external configuration backup
-remains necessary for recovery after controller loss (issue #27).
+OPS-004 separates `backup_create`, `backup_store` and `backup_restore`.
+Enable and select each independently. The scope is the enabled application
+SQLite databases and explicitly named persistent broker state files.
+Certificates, private certificate keys, installation settings, firmware
+artifacts, and other application files are outside this backup. A separately
+managed external configuration backup remains necessary for controller loss
+(issue #27).
 
 Declare `backup.yml` beside `application.yml` in the external installation.
-Use the actual Compose project labels, enabled services, named volumes and
-runtime paths. Example (synthetic):
+Use the actual Compose project labels, enabled services, logical named volumes
+and exact database and broker state paths. Example (synthetic):
 
 ```yaml
 target: node-01
@@ -241,85 +241,74 @@ volumes:
   primary-data: [primary.db]
   reports-data: [reports.db]
   monitor-data: [monitor.db]
-  broker-data: []
-  artifact-data: []
-files:
-  - .env
-  - deployments/example-instance/.env
-  - trust/ca.crt
-  - services/api/certs/api.crt
-  - services/api/certs/api.key
-  - services/api/certs/ca.crt
+broker_state:
+  broker-data: [messages.db, security.json, initialized]
 logs:
   - runtime/gateway/logs
   - runtime/broker/logs
 include_logs: false
 ```
 
-List every existing project volume, including retained data for a disabled
-service if it exists. Each value is the list of SQLite files relative to the
-volume, including retained legacy databases. Use `[]` for non-database
-volumes. Include all application configuration files and serving files from
-its existing certificate manifest. Private signing keys and external PKI
-state are outside application backup. The service list must match the running
+Declare every enabled database, including optional database-owning services
+when selected. The broker map is optional for deployments without a broker.
+Select only the broker's durable message persistence, authentication state and
+any required initialization marker. Broker volumes may also contain staged
+certificates, keys, generated configuration and temporary files. Those are
+excluded by the exact file list. Other named volumes and bind-mounted files
+are outside scope. Only selected volume identities, their consumers and
+selected file paths are checked. The service list must match the running
 Compose services; a stopped optional service is never started implicitly.
-An unexpected volume, database, writable bind mount or ignored serving file
-stops the operation. Tracked, read-only application code is recovered from the
-selected Git revision. Declare bind-mounted log directories even when log
-backup is disabled. Optional logs are archived separately; applications do
-not consume them during restore. The initial workflow assumes a dedicated
-checkout, ordinary Docker local volumes under `/var/lib/docker`, and SQLite.
-Other backends, custom storage drivers and external bind mounts need later
-qualification.
+Optional logs are archived separately and are not restored into the
+application. The initial workflow assumes ordinary Docker local volumes under
+`/var/lib/docker` and SQLite. Other database backends or storage drivers need
+separate qualification.
 
 ### Consistency, security and restore prerequisites
 
 Approve a maintenance window, ensure there is no in-flight provisioning or
-firmware build, and confirm the exact installation and recovery access. The
-backup stops the complete declared running project cleanly through standard
-Docker commands, captures the stopped volume and runtime state, then resumes
-only the previously running containers, even when capture fails. A forced
-stop, unexpected service or foreign volume consumer rejects the backup. If
-SSH or the operating system interrupts the run, inspect and recover the exact
-project with its documented Compose start command before retrying. No
-operator should run concurrent deployments, maintenance or direct Docker
-changes during either operation.
+other mutating application operation, and confirm the exact installation and
+recovery access. The backup stops the declared running project cleanly through
+standard Docker commands, captures the selected database and broker files,
+then resumes only the previously running containers, even when capture fails.
+A forced stop, unexpected running service or foreign selected-volume consumer
+rejects the backup. If SSH or the operating system interrupts the run, inspect
+and recover the exact project through its documented Compose start command
+before retrying. Do not run concurrent deployments, maintenance or direct
+Docker changes during either operation.
 
-SQLite files and any journal/WAL sidecars are captured together while all
-writers are stopped. The archive is verified after services resume: paths are
-inspected, the declared SQLite inventory is compared with the captured files,
-and `PRAGMA integrity_check` is run on disposable copies. This allows Hub,
-broker credentials, observations and catalog files to share one maintenance
-boundary without assuming cross-database transactions. Runtime sockets are
-excluded by the archive format. Symlinks, hardlinks, special files, and
-unsafe archive paths are refused. File contents, tokens and credentials are
-never printed. Logs, database snapshots and private application configuration
-can contain sensitive information; retain the restrictive permissions.
+Declared SQLite databases and any associated journal/WAL sidecars are captured
+together with the selected broker state while all writers are stopped. Shared
+memory files are transient and excluded. After services resume, the archive
+is checked against the exact declaration and `PRAGMA integrity_check` is run
+on disposable database copies. Symlinks, hardlinks, special files, and unsafe
+archive paths are refused for selected data. File contents, tokens and
+credentials are never printed. Broker authentication state, databases and
+optional logs can contain sensitive information; retain restrictive permissions.
 
-The archive is standard `tar.gz`, with a JSON manifest and `SHA256SUMS`.
-The manifest records the installation and application identity, selected Git
-revision, captured container image IDs, Compose volume labels, database and
-file declarations, UTC capture time and archive byte sizes/checksums. It
-supports ordinary `jq`/`sha256sum` inspection without a catalog database.
-Backups contain application state, not container images. Retain the compatible
-image/source revisions separately; mixed image builds require review before
-restore. Do not start a recovered copy while another copy of the same identity
-can communicate with production services.
+The archive is standard `tar.gz`, with a versioned JSON manifest and
+`SHA256SUMS`. The manifest records installation and application identity,
+selected Git revision, captured container image IDs and revisions, selected
+Compose volume labels and database/broker file declarations, UTC capture time,
+and archive byte sizes/checksums. It supports ordinary `jq`/`sha256sum`
+inspection without a catalog database. Retain the compatible source/image
+revisions separately. Review mixed image builds before restoration.
 
-Restore requires a prepared, matching source checkout on the approved
-replacement or isolated target, no running project services, and absent or
-empty project volumes. Existing declared runtime files must be identical to
-those in the selected backup, otherwise restoration stops. The stored archive
-and JSON manifest are verified locally and after guarded transfer. All archive
-paths and SQLite databases are checked before copying into destination
-volumes. Missing ordinary Docker volumes are recreated with the captured
-Compose labels. Numeric volume ownership and file permissions are preserved;
-application files belong to the approved account. Restore does not start
-services, regenerate credentials, overwrite different files, rotate trust or
-restore logs. A failed partial restore must be reviewed before further writes;
-no automatic deletion of persistent data is performed. Startup and independent
-application health/data checks require explicit approval. Initial live
-qualification remains outstanding.
+Restore requires an already deployed, compatible and stopped application
+with valid certificates, appropriate configuration, matching Compose volume
+identities and no concurrent writers. The matching checkout must be present.
+The archive is verified locally and after guarded transfer. All archive
+paths and SQLite databases are checked before destination writes. Only the
+selected database and broker files are replaced, retaining original data in
+private temporary locations until verification succeeds. Old selected SQLite
+sidecars absent from the archive are removed to prevent stale journal replay.
+If replacement fails, the original selected files are restored where possible;
+if rollback fails the private recovery files are retained for review. Numeric
+ownership and permissions are preserved. Other volume files, installation
+configuration, certificates, firmware artifacts and logs are untouched.
+Restore does not create volumes or start services. Startup and independent
+health/data checks require explicit approval. Do not connect a recovered copy
+while another copy of the same identity can communicate with production.
+Initial live qualification remains outstanding.
 
 ### Operations, storage and reporting
 

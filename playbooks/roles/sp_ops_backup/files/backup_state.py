@@ -62,7 +62,7 @@ def private_directory(path, uid):
 def identity(plan):
     # The target alias and address may change during recovery. Application and
     # installation identity and the approved source revision must agree.
-    return {key: plan[key] for key in ('environment', 'installation', 'project', 'services', 'volumes', 'files')} | {
+    return {key: plan[key] for key in ('environment', 'installation', 'project', 'services', 'volumes', 'broker_state')} | {
         'application': {key: plan['application'][key] for key in
                         ('kind', 'hub_id', 'instance', 'repository', 'checkout', 'version')},
         'backup_id': plan['id'], 'schema_version': 1,
@@ -97,16 +97,19 @@ def valid_volume_labels(labels, project, name):
             and labels.get('com.docker.compose.volume') == name)
 
 
-def project_volumes(plan, *, allow_missing=False):
+def selected_volumes(plan):
+    return plan['volumes'].keys() | plan['broker_state'].keys()
+
+
+def project_volumes(plan):
     project = plan['project']
-    expected = {f'{project}_{name}': name for name in plan['volumes']}
+    expected = {f'{project}_{name}': name for name in selected_volumes(plan)}
     found = set(docker('volume', 'ls', '-q', '--filter', f'label=com.docker.compose.project={project}').splitlines())
-    require(found <= expected.keys() and (allow_missing or found == expected.keys()),
-            'Compose volume inventory differs from the declared backup volumes.')
+    require(expected.keys() <= found, 'A selected Compose database or broker volume is missing.')
     root = Path(docker('info', '--format', '{{.DockerRootDir}}'))
     require(root == Path('/var/lib/docker'), 'Initial backup support requires Docker’s standard local data root.')
     volumes = {}
-    for full in sorted(found):
+    for full in sorted(expected):
         record = json.loads(docker('volume', 'inspect', '--format', '{{json .}}', full))
         name = expected[full]
         mount = safe_path(Path(record['Mountpoint']))
@@ -124,73 +127,16 @@ def verify_consumers(plan, containers, volumes):
         full = f"{plan['project']}_{name}"
         consumers = set(docker('ps', '-aq', '--no-trunc', '--filter', f'volume={full}').splitlines())
         require(consumers <= approved, 'A selected volume is mounted by another Compose project.')
-    checkout = Path(plan['application']['checkout'])
-    writable = {str(checkout / path) for path in plan['files'] + plan['logs']}
-    declared_files = {checkout / path for path in plan['files']}
-    for container in containers:
-        for mount in container['mounts']:
-            if mount['Type'] == 'volume':
-                require(mount['Name'] in {f"{plan['project']}_{name}" for name in volumes},
-                        'An enabled service mounts an undeclared volume.')
-            elif mount['RW']:
-                require(mount['Type'] == 'bind' and (mount['Source'] in writable
-                        or mount['Source'] == '/var/run/docker.sock'),
-                        'An enabled service has an undeclared writable bind mount.')
-            elif mount['Type'] == 'bind':
-                source = safe_path(Path(mount['Source']))
-                require(source.is_relative_to(checkout), 'An undeclared external read-only bind mount is present.')
-                ignored = subprocess.run(['/usr/bin/git', '-c', f'safe.directory={checkout}', '-C', str(checkout),
-                                          'check-ignore', '--quiet', '--', str(source.relative_to(checkout))],
-                                         env={'PATH': '/usr/bin:/bin', 'GIT_CONFIG_GLOBAL': '/dev/null',
-                                              'GIT_CONFIG_NOSYSTEM': '1'}, capture_output=True, check=False)
-                require(ignored.returncode in (0, 1), 'Cannot inspect whether a mounted path is tracked.')
-                if ignored.returncode == 0:
-                    paths = {p for p in source.rglob('*') if p.is_file()} if source.is_dir() else {source}
-                    require(paths <= declared_files, 'An ignored read-only bind contains undeclared persistent files.')
-                else:
-                    tracked = subprocess.run(['/usr/bin/git', '-c', f'safe.directory={checkout}', '-C', str(checkout),
-                                              'ls-files', '--error-unmatch', '--', str(source.relative_to(checkout))],
-                                             env={'PATH': '/usr/bin:/bin', 'GIT_CONFIG_GLOBAL': '/dev/null',
-                                                  'GIT_CONFIG_NOSYSTEM': '1'}, capture_output=True, check=False)
-                    require(tracked.returncode == 0, 'An untracked mounted file or directory needs explicit review.')
+    active = [container for container in containers if container['running']] or containers
+    mounted = {mount['Name'] for container in active for mount in container['mounts']
+               if mount['Type'] == 'volume'}
+    require({f"{plan['project']}_{name}" for name in volumes} <= mounted,
+            'A selected volume is not mounted by this application project.')
 
 
-def app_files(plan, *, restore=False):
-    checkout = safe_path(Path(plan['application']['checkout']))
-    uid = pwd.getpwnam(plan['owner']).pw_uid
-    result = {}
-    for name in plan['files']:
-        path = safe_path(checkout / name)
-        for parent in path.parents:
-            if parent == checkout:
-                break
-            if parent.exists():
-                info = parent.stat()
-                require(parent.is_dir() and info.st_uid == uid and not info.st_mode & 0o022,
-                        'An application directory has unsafe ownership or permissions.')
-        if path.exists():
-            info = path.stat()
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o022,
-                    'A declared application file is unsafe.')
-            require(not (path.name == '.env' or path.suffix == '.key') or not info.st_mode & 0o077,
-                    'Private application settings and keys must have restrictive permissions.')
-        else:
-            require(restore, 'A declared application file is missing.')
-        result[name] = path
-    return result
-
-
-def sqlite_inventory(directory):
-    databases = set()
-    for path in directory.rglob('*'):
-        info = path.lstat()
-        require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISSOCK(info.st_mode),
-                'A declared volume contains a link or unsupported special file.')
-        if stat.S_ISREG(info.st_mode):
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
-                if stream.read(16) == b'SQLite format 3\x00':
-                    databases.add(str(path.relative_to(directory)))
-    return databases
+def check_database_file(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        require(stream.read(16) == b'SQLite format 3\x00', 'A declared database is not SQLite.')
 
 
 def check_create(plan):
@@ -200,15 +146,20 @@ def check_create(plan):
             'Running Compose services differ from the enabled backup declaration.')
     volumes = project_volumes(plan)
     verify_consumers(plan, containers, volumes)
-    files = app_files(plan)
     for name, paths in plan['volumes'].items():
-        require(sqlite_inventory(volumes[name]['path']) == set(paths),
-                'SQLite files differ from the declared database inventory.')
-    for name in plan['logs']:
-        require(safe_path(Path(plan['application']['checkout']) / name).is_dir(),
-                'A declared log directory is unavailable.')
+        for path in paths:
+            check_database_file(state_file(volumes[name]['path'], path))
+        for path in optional_paths(plan, name):
+            state_file(volumes[name]['path'], path, optional=True)
+    for name, paths in plan['broker_state'].items():
+        for path in paths:
+            state_file(volumes[name]['path'], path)
+    if plan['include_logs']:
+        for name in plan['logs']:
+            require(safe_path(Path(plan['application']['checkout']) / name).is_dir(),
+                    'A declared log directory is unavailable.')
     require(not (remote_parent(plan) / plan['id']).exists(), 'Backup ID already exists; choose a new ID.')
-    return running, volumes, files
+    return running, volumes
 
 
 def archive_member(member):
@@ -221,7 +172,25 @@ def archive_member(member):
     return member
 
 
-def write_state(archive, plan, volumes, files, containers):
+def state_file(root, name, *, optional=False):
+    path = safe_path(root / name)
+    if optional and not path.exists():
+        return None
+    require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
+            'A selected database or broker state file is missing, linked or unsafe.')
+    return path
+
+
+def required_paths(plan, volume):
+    return set(plan['volumes'].get(volume, [])) | set(plan['broker_state'].get(volume, []))
+
+
+def optional_paths(plan, volume, *, restore=False):
+    suffixes = ('-wal', '-journal', '-shm') if restore else ('-wal', '-journal')
+    return {path + suffix for path in plan['volumes'].get(volume, []) for suffix in suffixes}
+
+
+def write_state(archive, plan, volumes, containers):
     manifest = identity(plan) | {
         'captured_at': utc_now(),
         'images': {c['service']: c['image'] for c in containers},
@@ -233,9 +202,11 @@ def write_state(archive, plan, volumes, files, containers):
     with tarfile.open(archive, 'x:gz') as bundle:
         bundle.add(metadata, arcname='manifest.json', filter=archive_member)
         for name, entry in volumes.items():
-            bundle.add(entry['path'], arcname=f'volumes/{name}', filter=archive_member)
-        for name, path in files.items():
-            bundle.add(path, arcname=f'files/{name}', filter=archive_member)
+            bundle.add(entry['path'], arcname=f'volumes/{name}', recursive=False, filter=archive_member)
+            for path in sorted(required_paths(plan, name) | optional_paths(plan, name)):
+                source = state_file(entry['path'], path, optional=path in optional_paths(plan, name))
+                if source is not None:
+                    bundle.add(source, arcname=f'volumes/{name}/{path}', recursive=False, filter=archive_member)
     metadata.unlink()
 
 
@@ -244,15 +215,15 @@ def inspect_state(archive, plan, destination=None):
         entries = bundle.getmembers()
         names = {member.name for member in entries}
         require(len(names) == len(entries), 'Archive contains duplicate entries.')
-        roots = {f'volumes/{name}' for name in plan['volumes']}
-        files = {f'files/{name}' for name in plan['files']}
+        roots = {f'volumes/{name}' for name in selected_volumes(plan)}
+        required = {f'volumes/{volume}/{path}' for volume in selected_volumes(plan) for path in required_paths(plan, volume)}
+        optional = {f'volumes/{volume}/{path}' for volume in selected_volumes(plan) for path in optional_paths(plan, volume)}
         for member in entries:
             archive_member(member)
             name = member.name
-            require((name == 'manifest.json' and member.isfile()) or (name in files and member.isfile())
-                    or (name in roots and member.isdir()) or any(name.startswith(root + '/') for root in roots),
-                    'Archive contains an undeclared file or volume.')
-        require(roots | files | {'manifest.json'} <= names, 'Archive is missing declared state.')
+            require((name in {'manifest.json'} | required | optional and member.isfile())
+                    or (name in roots and member.isdir()), 'Archive contains an undeclared state file.')
+        require(roots | required | {'manifest.json'} <= names, 'Archive is missing declared state.')
         manifest = json.load(bundle.extractfile('manifest.json'))
         require(all(manifest.get(key) == value for key, value in identity(plan).items()),
                 'Backup identity, source revision or state declaration differs from the selected installation.')
@@ -266,9 +237,9 @@ def inspect_state(archive, plan, destination=None):
 def check_databases(stage, plan):
     for name, declared in plan['volumes'].items():
         directory = stage / 'volumes' / name
-        require(sqlite_inventory(directory) == set(declared), 'SQLite files differ from the declared database inventory.')
         for name in declared:
-            path = directory / name
+            path = state_file(directory, name)
+            check_database_file(path)
             # SQLite may create shared-memory files even for read-only access
             # to a WAL database. Check a disposable copy, not the restore stage.
             with tempfile.TemporaryDirectory() as temp:
@@ -363,7 +334,7 @@ def backup_lock(plan):
 
 
 def create(plan):
-    running, volumes, files = check_create(plan)
+    running, volumes = check_create(plan)
     parent = remote_parent(plan)
     uid = pwd.getpwnam(plan['owner']).pw_uid
     with tempfile.TemporaryDirectory(prefix='.backup-', dir=parent) as temp:
@@ -377,7 +348,7 @@ def create(plan):
                     and not any(c['running'] for c in stopped), 'Writers did not stop cleanly.')
             verify_consumers(plan, stopped, volumes)
             require(project_volumes(plan) == volumes, 'Volume state changed while stopping writers.')
-            write_state(stage / ARCHIVES[0], plan, volumes, files, running)
+            write_state(stage / ARCHIVES[0], plan, volumes, running)
             if plan['include_logs']:
                 write_logs(stage / ARCHIVES[1], plan, running)
         finally:
@@ -433,71 +404,94 @@ def publish(plan, source):
 def restore_destinations(plan):
     containers = project_containers(plan)
     require(not any(c['running'] for c in containers), 'Stop the application before restore.')
-    volumes = project_volumes(plan, allow_missing=True)
-    existing_names = set(docker('volume', 'ls', '-q').splitlines())
-    require(not any(f"{plan['project']}_{name}" in existing_names
-                    for name in set(plan['volumes']) - volumes.keys()),
-            'A destination volume name belongs to an undeclared project.')
+    require(set(plan['services']) <= {c['service'] for c in containers},
+            'Restore requires an already deployed Compose project.')
+    volumes = project_volumes(plan)
     verify_consumers(plan, containers, volumes)
-    require(all(not any(entry['path'].iterdir()) for entry in volumes.values()),
-            'Restore requires empty destination volumes.')
-    return volumes, app_files(plan, restore=True)
+    for name, entry in volumes.items():
+        for path in required_paths(plan, name) | optional_paths(plan, name, restore=True):
+            destination = safe_path(entry['path'] / path)
+            require(destination.parent.is_dir(), 'A selected restore destination directory is missing.')
+            state_file(entry['path'], path, optional=True)
+    return volumes
+
+
+def same_file(source, destination):
+    a, b = source.stat(), destination.stat()
+    return (a.st_uid == b.st_uid and a.st_gid == b.st_gid
+            and stat.S_IMODE(a.st_mode) == stat.S_IMODE(b.st_mode) and digest(source) == digest(destination))
+
+
+def replace_state(stage, plan, volumes):
+    workspaces = []
+    replacements = []
+    applied = []
+    cleanup = True
+    try:
+        # Prepare every replacement on its destination filesystem before
+        # altering any live data. Existing files are retained until success.
+        for name, entry in volumes.items():
+            root = entry['path']
+            workspace = Path(tempfile.mkdtemp(prefix='.sp-ops-restore-', dir=root))
+            workspaces.append(workspace)
+            for index, path in enumerate(sorted(required_paths(plan, name) | optional_paths(plan, name, restore=True))):
+                destination = safe_path(root / path)
+                original = state_file(root, path, optional=True)
+                source = stage / 'volumes' / name / path
+                staged = None
+                if source.exists():
+                    staged = workspace / f'new-{index}'
+                    subprocess.run(['/usr/bin/cp', '-a', str(source), str(staged)], check=True)
+                    require(same_file(source, staged), 'Staged restore data failed integrity verification.')
+                replacements.append((destination, original, staged, source, workspace / f'old-{index}'))
+        for destination, original, staged, _, old in replacements:
+            applied.append((destination, original, old))
+            if original is not None:
+                original.rename(old)
+            if staged is not None:
+                staged.rename(destination)
+        for destination, _, staged, source, _ in replacements:
+            # The rename was on the same filesystem; verify restored contents
+            # against the archive stage and absence of obsolete SQLite sidecars.
+            if staged is None:
+                require(not destination.exists(), 'An obsolete selected SQLite sidecar remains.')
+            else:
+                require(same_file(source, destination), 'Restored state differs from the verified archive.')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        try:
+            for destination, original, old in reversed(applied):
+                if old.exists():
+                    old.replace(destination)
+                elif original is None and destination.exists():
+                    destination.unlink()
+        except OSError:
+            cleanup = False
+            raise ValueError('Restore rollback failed. Retain private recovery files and keep services stopped.') from None
+        raise
+    finally:
+        if cleanup:
+            for workspace in workspaces:
+                shutil.rmtree(workspace)
 
 
 def restore(plan, source, check=False):
     checksums = verify_artifacts(source, plan, state_only=True)
-    volumes, files = restore_destinations(plan)
+    volumes = restore_destinations(plan)
     with tempfile.TemporaryDirectory() as temp:
         stage = Path(temp)
         manifest = inspect_state(source / ARCHIVES[0], plan, stage)
         check_databases(stage, plan)
         require(digest(source / ARCHIVES[0]) == checksums[ARCHIVES[0]], 'Backup changed during verification.')
         labels = manifest['volume_labels']
-        require(set(labels) == set(plan['volumes']), 'Backup volume metadata is incomplete.')
+        require(set(labels) == selected_volumes(plan), 'Backup volume metadata is incomplete.')
         for name, entry in labels.items():
             require(valid_volume_labels(entry, plan['project'], name),
                     'Backup volume labels do not identify the selected Compose project.')
-            require(name not in volumes or volumes[name]['labels'] == entry,
-                    'An existing destination volume has different Compose metadata.')
-        for name, path in files.items():
-            require(not path.exists() or (digest(path) == digest(stage / 'files' / name)
-                    and stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE((stage / 'files' / name).stat().st_mode)),
-                    'Restore would overwrite a different application file.')
+            require(volumes[name]['labels'] == entry, 'Destination Compose volume metadata differs from the backup.')
         if check:
             return 'Restore prerequisites verified; no destination changes.'
-        for name in plan['volumes']:
-            if name not in volumes:
-                options = [arg for key, value in labels[name].items() for arg in ('--label', f'{key}={value}')]
-                docker('volume', 'create', *options, f"{plan['project']}_{name}")
-        volumes, files = restore_destinations(plan)
-        require(set(volumes) == set(labels) and all(v['labels'] == labels[name] for name, v in volumes.items()),
-                'Destination volume metadata differs from the verified backup.')
-        uid = pwd.getpwnam(plan['owner']).pw_uid
-        gid = pwd.getpwnam(plan['owner']).pw_gid
-        for name, entry in volumes.items():
-            # Native cp -a keeps the volume’s numeric ownership and permissions.
-            subprocess.run(['/usr/bin/cp', '-a', str(stage / 'volumes' / name) + '/.', str(entry['path'])], check=True)
-            for path in (stage / 'volumes' / name).rglob('*'):
-                restored = entry['path'] / path.relative_to(stage / 'volumes' / name)
-                require(path.stat().st_uid == restored.stat().st_uid and path.stat().st_gid == restored.stat().st_gid
-                        and stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(restored.stat().st_mode)
-                        and (not path.is_file() or digest(path) == digest(restored)),
-                        'Restored volume content or permissions differ from the verified archive.')
-        for name, path in files.items():
-            if not path.exists():
-                for directory in reversed(path.parents):
-                    if not directory.exists():
-                        directory.mkdir(mode=0o700)
-                        os.chown(directory, uid, gid)
-                original = stage / 'files' / name
-                with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY,
-                                       stat.S_IMODE(original.stat().st_mode)), 'wb') as output:
-                    with original.open('rb') as stream:
-                        shutil.copyfileobj(stream, output)
-                    os.fchown(output.fileno(), uid, gid)
-                    os.fchmod(output.fileno(), stat.S_IMODE(original.stat().st_mode))
-            require(digest(path) == digest(stage / 'files' / name), 'Restored application file checksum differs.')
-    return 'Application state restored. Services remain stopped pending explicit startup approval.'
+        replace_state(stage, plan, volumes)
+    return 'Selected database and broker state restored. Services remain stopped pending explicit startup approval.'
 
 
 def run_operation(plan, operation):

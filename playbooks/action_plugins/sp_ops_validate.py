@@ -403,11 +403,11 @@ def backup_path(value):
     return value
 
 
-def backup_selection(install, target, application):
+def backup_selection(install, target):
     values = read_yaml(install / "backup.yml")
-    required = {"target", "project", "services", "volumes", "files"}
-    require(required <= values.keys() <= required | {"logs", "include_logs"},
-            "Declare target, project, services, volumes and files in backup.yml.")
+    required = {"target", "project", "services", "volumes"}
+    require(required <= values.keys() <= required | {"broker_state", "logs", "include_logs"},
+            "Declare target, project, services, database volumes and optional broker_state in backup.yml.")
     require(values["target"] == target, "Backup target must match the selected host alias.")
     name = re.compile(r"[a-z0-9][a-z0-9_-]*")
     require(isinstance(values["project"], str) and name.fullmatch(values["project"]),
@@ -416,39 +416,27 @@ def backup_selection(install, target, application):
     require(isinstance(services, list) and services and all(isinstance(s, str) and name.fullmatch(s) for s in services)
             and len(services) == len(set(services)), "Declare the unique enabled Compose services.")
     volumes = values["volumes"]
-    require(isinstance(volumes, dict) and volumes and all(isinstance(v, str) and name.fullmatch(v) for v in volumes),
-            "Declare the Compose volume names and their SQLite database paths.")
-    for paths in volumes.values():
-        require(isinstance(paths, list) and all(isinstance(p, str) for p in paths)
-                and len(paths) == len(set(paths)), "Database paths must be unique relative paths in each volume.")
-        for path in paths:
-            backup_path(path)
-    files = values["files"]
+    broker = values.get("broker_state", {})
+    for selected in (volumes, broker):
+        require(isinstance(selected, dict) and all(isinstance(v, str) and name.fullmatch(v) for v in selected),
+                "Declare Compose volume names and exact relative state file paths.")
+        for paths in selected.values():
+            require(isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)
+                    and len(paths) == len(set(paths)), "Select unique state files in each volume.")
+            for path in paths:
+                backup_path(path)
+    require(volumes and not volumes.keys() & broker.keys(),
+            "Declare database volumes and separate broker state volumes.")
+    require(all(Path(path).suffix.lower() not in {".crt", ".key", ".pem", ".cer", ".p12", ".pfx", ".conf", ".env"}
+                and not Path(path).name.lower().startswith(".env") for paths in broker.values() for path in paths),
+            "Broker state excludes certificates, keys and installation configuration.")
     logs = values.get("logs", [])
-    for paths in (files, logs):
-        require(isinstance(paths, list) and all(isinstance(p, str) for p in paths)
-                and len(paths) == len(set(paths)), "Declare unique application-relative files and log directories.")
-        for path in paths:
-            backup_path(path)
-    require(files and not any(a == b or a.startswith(b + "/") for a in files for b in logs),
-            "Declare persistent files separately from optional log directories.")
+    require(isinstance(logs, list) and all(isinstance(p, str) for p in logs)
+            and len(logs) == len(set(logs)), "Declare unique application-relative log directories.")
+    for path in logs:
+        backup_path(path)
     require(type(values.get("include_logs", False)) is bool, "include_logs must be a YAML boolean.")
-    if application.get("deployment"):
-        declared = application["deployment"]
-        require(isinstance(declared, dict) and isinstance(declared.get("configuration"), list)
-                and all(isinstance(f, dict) and f.get("path") in files for f in declared["configuration"]),
-                "Include the declared application configuration files in the backup.")
-    manifest_path = install / "certificates.yml"
-    if manifest_path.exists() or manifest_path.is_symlink():
-        manifest = read_yaml(manifest_path)
-        require(isinstance(manifest.get("trust"), str) and isinstance(manifest.get("services"), list)
-                and all(isinstance(service, dict) and {"certificate", "key"} <= service.keys()
-                        for service in manifest["services"]), "Review the existing serving certificate manifest.")
-        certificate_files = [manifest["trust"]] + [service[key] for service in manifest["services"]
-                             for key in ("certificate", "key", "trust_copy") if key in service]
-        require(all(isinstance(path, str) and path in files for path in certificate_files),
-                "Include the existing serving certificate manifest's files in the backup.")
-    return {**values, "logs": logs, "include_logs": values.get("include_logs", False)}
+    return {**values, "broker_state": broker, "logs": logs, "include_logs": values.get("include_logs", False)}
 
 
 def application_selection(install, target):
@@ -1195,7 +1183,7 @@ class ActionModule(ActionBase):
                 if selected & BACKUP_CAPABILITIES:
                     require(list(hosts) == [target], "Backup and restore require one exact host alias.")
                     application = application_selection(install, target)
-                    backup = backup_selection(install, target, application)
+                    backup = backup_selection(install, target)
                     backup_id = os.environ.get("SP_OPS_BACKUP_ID", "")
                     require(not provision or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", backup_id),
                             "Select BACKUP_ID with up to 64 lowercase letters, digits, hyphens or underscores.")
@@ -1321,7 +1309,7 @@ class ActionModule(ActionBase):
                         intended_change={
                             "backup_create": "Stop the approved application writers, capture consistent state, and resume them.",
                             "backup_store": "Verify and transfer the selected backup to private controller storage.",
-                            "backup_restore": "Restore the selected backup to empty, stopped application storage without starting services.",
+                            "backup_restore": "Replace selected database and broker state in the deployed, stopped application without starting services.",
                         }[capability])
                 elif capability == "security_updates":
                     result["selection"]["intended_change"] = (

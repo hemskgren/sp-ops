@@ -58,7 +58,7 @@ The available roles are [base provisioning](base-provisioning.md),
 [DNS caching](dns-caching.md), [security updates and host logging](updates-logging.md),
 [host firewall and Docker](docker-firewall.md), and
 [application source and certificate delivery](application-delivery.md).
-See [application backup and recovery](application-delivery.md#application-backup-and-recovery)
+See [application database and broker backup](application-delivery.md#application-database-and-broker-backup)
 for the optional installation-specific backup declaration.
 [Capability decision](adr/0004-capabilities.md)
 

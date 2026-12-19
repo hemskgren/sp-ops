@@ -34,9 +34,9 @@ def scope(tmp_path, monkeypatch):
     settings.chmod(0o600)
     plan = {'id': '20260101t020000z', 'environment': 'lab', 'installation': 'example-a',
             'owner': pwd.getpwuid(uid).pw_name, 'project': 'example-project',
-            'services': ['api', 'observations', 'monitor'], 'files': ['.env'], 'logs': [], 'include_logs': False,
+            'services': ['api', 'observations', 'monitor', 'broker'], 'logs': [], 'include_logs': False,
             'volumes': {'primary': ['main.db'], 'reports': ['reports.db', 'legacy.db'],
-                        'monitor': ['monitor.db'], 'broker': [], 'artifacts': []},
+                        'monitor': ['monitor.db']}, 'broker_state': {'broker': ['state.bin', 'security.json']},
             'application': {'kind': 'local', 'hub_id': 'example-hub', 'instance': 'unit-a',
                             'repository': 'https://example.test/owner/application.git', 'checkout': str(checkout),
                             'version': {'commit': '1' * 40}}, 'store': str(tmp_path / 'store')}
@@ -50,8 +50,15 @@ def scope(tmp_path, monkeypatch):
             with sqlite3.connect(path / database) as db:
                 db.execute('create table records (value text)')
                 db.execute('insert into records values (?)', ('fixture',))
-        if not databases:
-            (path / 'state.bin').write_bytes(b'fixture persistent state')
+    broker = tmp_path / 'broker'
+    broker.mkdir(mode=0o700)
+    volumes['broker'] = {'path': broker, 'labels': {'com.docker.compose.project': plan['project'],
+                                                     'com.docker.compose.volume': 'broker'}}
+    (broker / 'state.bin').write_bytes(b'fixture persistent state')
+    (broker / 'security.json').write_text('{}')
+    (broker / 'runtime.key').write_text('fixture-excluded-key')
+    (broker / 'runtime.conf').write_text('fixture-excluded-config')
+    (checkout / 'firmware.zip').write_bytes(b'fixture-excluded-artifact')
     containers = [{'id': f'container-{name}', 'service': name, 'image': 'sha256:fixture', 'running': True, 'exit': 0}
                   for name in plan['services']]
     return plan, volumes, {'.env': settings}, containers
@@ -61,7 +68,7 @@ def make_archive(tmp_path, scope):
     plan, volumes, files, containers = scope
     directory = tmp_path / 'backup'
     directory.mkdir(mode=0o700)
-    backup.write_state(directory / 'state.tar.gz', plan, volumes, files, containers)
+    backup.write_state(directory / 'state.tar.gz', plan, volumes, containers)
     backup.write_checksums(directory, False, plan)
     for path in directory.iterdir():
         path.chmod(0o600)
@@ -89,29 +96,42 @@ def test_backup_manifest_integrity_and_storage(tmp_path, scope):
         backup.verify_artifacts(directory, plan)
 
 
-def test_restore_and_reject_existing_state(tmp_path, scope, monkeypatch):
+def test_restore_replaces_only_selected_state(tmp_path, scope, monkeypatch):
     plan, volumes, files, _ = scope
     archive = make_archive(tmp_path, scope)
     original_settings = files['.env'].read_bytes()
-    files['.env'].unlink()
+    original_artifact = (files['.env'].parent / 'firmware.zip').read_bytes()
     destination = {}
     for name, source in volumes.items():
         location = tmp_path / f'restored-{name}'
         location.mkdir(mode=0o700)
         destination[name] = {**source, 'path': location}
-    monkeypatch.setattr(backup, 'project_containers', lambda plan: [])
-    monkeypatch.setattr(backup, 'project_volumes', lambda plan, allow_missing=False: destination)
+        for path in backup.required_paths(plan, name):
+            (location / path).write_bytes(b'old state')
+    (destination['broker']['path'] / 'runtime.key').write_bytes(b'target-key')
+    (destination['broker']['path'] / 'runtime.conf').write_bytes(b'target-config')
+    (destination['primary']['path'] / 'main.db-wal').write_bytes(b'old WAL')
+    (destination['primary']['path'] / 'main.db-shm').write_bytes(b'old SHM')
+    monkeypatch.setattr(backup, 'project_containers', lambda plan: [{'service': service, 'running': False} for service in plan['services']])
+    monkeypatch.setattr(backup, 'project_volumes', lambda plan: destination)
     monkeypatch.setattr(backup, 'verify_consumers', lambda *args: None)
     monkeypatch.setattr(backup, 'docker', lambda *args: '')
     assert 'no destination changes' in backup.restore(plan, archive, check=True)
-    assert not files['.env'].exists() and all(not list(v['path'].iterdir()) for v in destination.values())
+    assert files['.env'].read_bytes() == original_settings
+    assert (destination['primary']['path'] / 'main.db').read_bytes() == b'old state'
     assert 'Services remain stopped' in backup.restore(plan, archive)
     assert files['.env'].read_bytes() == original_settings
     assert files['.env'].stat().st_mode & 0o777 == 0o600
     for name, source in volumes.items():
-        for file in source['path'].iterdir():
-            assert (destination[name]['path'] / file.name).read_bytes() == file.read_bytes()
-    with pytest.raises(ValueError, match='empty destination'):
+        for path in backup.required_paths(plan, name):
+            assert (destination[name]['path'] / path).read_bytes() == (source['path'] / path).read_bytes()
+    assert (destination['broker']['path'] / 'runtime.key').read_bytes() == b'target-key'
+    assert (destination['broker']['path'] / 'runtime.conf').read_bytes() == b'target-config'
+    assert (files['.env'].parent / 'firmware.zip').read_bytes() == original_artifact
+    assert not (destination['primary']['path'] / 'main.db-wal').exists()
+    assert not (destination['primary']['path'] / 'main.db-shm').exists()
+    monkeypatch.setattr(backup, 'project_containers', lambda plan: [{'service': 'api', 'running': True}])
+    with pytest.raises(ValueError, match='Stop the application'):
         backup.restore(plan, archive)
 
 
@@ -128,7 +148,7 @@ def test_reject_unsafe_archive_members(tmp_path, scope, name):
     assert not (tmp_path / 'escape').exists()
 
 
-def test_reject_undeclared_database_and_identity(tmp_path, scope):
+def test_exclude_unrelated_database_and_reject_wrong_identity(tmp_path, scope):
     plan, volumes, _, _ = scope
     with sqlite3.connect(volumes['primary']['path'] / 'extra.db') as db:
         db.execute('create table records (value text)')
@@ -136,17 +156,66 @@ def test_reject_undeclared_database_and_identity(tmp_path, scope):
     stage = tmp_path / 'stage'
     stage.mkdir()
     backup.inspect_state(directory / 'state.tar.gz', plan, stage)
-    with pytest.raises(ValueError, match='database inventory'):
-        backup.check_databases(stage, plan)
+    backup.check_databases(stage, plan)
+    assert not (stage / 'volumes/primary/extra.db').exists()
+    assert not (stage / 'volumes/broker/runtime.key').exists()
+    assert not (stage / 'volumes/broker/runtime.conf').exists()
+    assert not (stage / 'files').exists()
     with pytest.raises(ValueError, match='identity'):
         backup.inspect_state(directory / 'state.tar.gz', {**plan, 'installation': 'other'})
+
+
+def test_selected_volume_consumers_ignore_unrelated_mounts(scope, monkeypatch):
+    plan, volumes, _, _ = scope
+    containers = [{'id': 'approved', 'running': True, 'mounts': [
+        {'Type': 'volume', 'Name': f"{plan['project']}_{name}"} for name in volumes
+    ] + [{'Type': 'bind', 'Source': '/unrelated/certs', 'RW': False},
+         {'Type': 'volume', 'Name': 'unselected-artifacts'}]}]
+    monkeypatch.setattr(backup, 'docker', lambda *args: 'approved')
+    backup.verify_consumers(plan, containers, volumes)
+    monkeypatch.setattr(backup, 'docker', lambda *args: 'approved\nforeign')
+    with pytest.raises(ValueError, match='another Compose project'):
+        backup.verify_consumers(plan, containers, volumes)
+
+
+def test_restore_failure_rolls_back_only_selected_files(tmp_path, scope, monkeypatch):
+    plan, volumes, files, _ = scope
+    archive = make_archive(tmp_path, scope)
+    stage = tmp_path / 'stage'
+    stage.mkdir()
+    backup.inspect_state(archive / 'state.tar.gz', plan, stage)
+    before = {}
+    for name, entry in volumes.items():
+        for path in backup.required_paths(plan, name):
+            target = entry['path'] / path
+            target.write_bytes(b'original state')
+            before[target] = target.read_bytes()
+    before[files['.env']] = files['.env'].read_bytes()
+    key = volumes['broker']['path'] / 'runtime.key'
+    before[key] = key.read_bytes()
+    rename = Path.rename
+    applied = 0
+
+    def fail_second_replacement(source, target):
+        nonlocal applied
+        if source.name.startswith('new-'):
+            applied += 1
+            if applied == 2:
+                raise OSError('synthetic replacement failure')
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, 'rename', fail_second_replacement)
+    with pytest.raises(OSError, match='synthetic replacement failure'):
+        backup.replace_state(stage, plan, volumes)
+    assert applied == 2 and all(path.read_bytes() == value for path, value in before.items())
+    assert all(not list(entry['path'].glob('.sp-ops-restore-*')) for entry in volumes.values())
 
 
 def test_failed_capture_resumes_writers(tmp_path, scope, monkeypatch):
     plan, volumes, files, containers = scope
     parent = backup.remote_parent(plan)
     parent.mkdir(parents=True)
-    monkeypatch.setattr(backup, 'check_create', lambda plan: (containers, volumes, files))
+    monkeypatch.setattr(backup, 'check_create', lambda plan: (containers, volumes))
     monkeypatch.setattr(backup, 'project_volumes', lambda plan: volumes)
     monkeypatch.setattr(backup, 'verify_consumers', lambda *args: None)
     operations = []
@@ -171,7 +240,7 @@ def test_capture_resumes_services_and_separates_logs(tmp_path, scope, monkeypatc
     plan['include_logs'] = True
     parent = backup.remote_parent(plan)
     parent.mkdir(parents=True)
-    monkeypatch.setattr(backup, 'check_create', lambda plan: (containers, volumes, files))
+    monkeypatch.setattr(backup, 'check_create', lambda plan: (containers, volumes))
     monkeypatch.setattr(backup, 'project_volumes', lambda plan: volumes)
     monkeypatch.setattr(backup, 'verify_consumers', lambda *args: None)
     operations = []
@@ -219,19 +288,18 @@ def test_versioned_private_jsonl_reporting(tmp_path, scope):
     assert 'fixture-credential' not in report.read_text()
 
 
-def test_backup_selection_rejects_traversal_and_missing_config(tmp_path, scope):
+def test_backup_selection_rejects_traversal_and_unrelated_files(tmp_path, scope):
     plan, _, _, _ = scope
-    application = {**plan['application'], 'deployment': {'configuration': [{'path': '.env'}]}}
-    external = {key: plan[key] for key in ('project', 'services', 'volumes', 'files')}
+    external = {key: plan[key] for key in ('project', 'services', 'volumes', 'broker_state')}
     external['target'] = 'node-01'
     file = tmp_path / 'backup.yml'
     file.write_text(yaml.safe_dump(external))
     file.chmod(0o600)
-    assert validation.backup_selection(tmp_path, 'node-01', application)['volumes'] == plan['volumes']
-    for edit in ({'files': ['../outside']}, {'files': ['other.env']}, {'services': ['api', 'api']}, {'target': 'node-02'}):
+    assert validation.backup_selection(tmp_path, 'node-01')['volumes'] == plan['volumes']
+    for edit in ({'volumes': {'primary': ['../outside']}}, {'files': ['.env']}, {'broker_state': {'broker': ['runtime.key']}}, {'services': ['api', 'api']}, {'target': 'node-02'}):
         file.write_text(yaml.safe_dump({**external, **edit}))
         with pytest.raises(validation.InvalidConfiguration):
-            validation.backup_selection(tmp_path, 'node-01', application)
+            validation.backup_selection(tmp_path, 'node-01')
 
 
 def test_native_backup_selection_and_required_id(tmp_path, scope):
@@ -244,7 +312,7 @@ def test_native_backup_selection_and_required_id(tmp_path, scope):
     write(policy_path, yaml.safe_dump(policy))
     application = {**plan['application'], 'checkout': '/srv/example-app', 'target': 'node-01'}
     write(inventory.parent / 'application.yml', yaml.safe_dump(application))
-    settings = {key: plan[key] for key in ('project', 'services', 'volumes', 'files')}
+    settings = {key: plan[key] for key in ('project', 'services', 'volumes', 'broker_state')}
     write(inventory.parent / 'backup.yml', yaml.safe_dump({**settings, 'target': 'node-01'}))
     env = playbook_env(tmp_path, external, 'node-01')
     env['SP_OPS_CAPABILITIES'] = 'backup_create'
