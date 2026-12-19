@@ -361,24 +361,29 @@ def test_native_store_uses_private_archive_and_reporting(tmp_path, scope):
     archive.rename(directory)
     run = tmp_path / 'run'
     run.mkdir(mode=0o700)
-    # Execute the real role through a disposable local play, overriding only the
-    # remote staging root to keep all data within the test fixture.
+    # Keep the fixture local while inheriting the guarded play connection.
+    # Explicit localhost inventory must not inherit that remote connection.
     program = Path(SPEC.origin).read_text().replace("Path('/var/lib/sp-ops/backups')", f'Path({str(backup.REMOTE_ROOT)!r})')
     # Local synthetic reports use the same parent and permissions, without root
     # ownership requirements from the managed-host staging directory.
     program = program.replace('info.st_uid == 0', 'info.st_uid == os.getuid()')
     program_file = write(tmp_path / 'backup_state.py', program)
     playbook = write(tmp_path / 'store.yml', yaml.safe_dump([{
-        'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+        'hosts': 'fixture', 'connection': 'sp_ops_guarded_ssh', 'gather_facts': False,
         'vars': {'sp_ops_backup': plan, 'sp_ops_backup_plan': {**plan, 'report': True},
                  'sp_ops_backup_program': "{{ lookup('ansible.builtin.file', " + repr(str(program_file)) + ") }}",
                  'sp_ops_backup_scratch': str(run),
                  'sp_ops_backup_remote_directory': str(directory)},
         'tasks': [{'ansible.builtin.include_role': {'name': 'sp_ops_backup', 'tasks_from': 'backup_store.yml'}}],
     }]))
+    inventory = write(tmp_path / 'inventory.yml', yaml.safe_dump({'all': {'hosts': {
+        'fixture': {'ansible_connection': 'ansible.builtin.local'}, 'localhost': None,
+    }}}))
     env = {**os.environ, 'ANSIBLE_CONFIG': str(write(tmp_path / 'ansible.cfg', '')),
-           'ANSIBLE_ROLES_PATH': str(ROOT / 'playbooks/roles'), 'ANSIBLE_HOME': str(tmp_path / 'ansible')}
-    result = subprocess.run([str(ROOT / '.venv/bin/ansible-playbook'), '-i', 'localhost,', str(playbook)],
+           'ANSIBLE_ROLES_PATH': str(ROOT / 'playbooks/roles'), 'ANSIBLE_HOME': str(tmp_path / 'ansible'),
+           'ANSIBLE_CONNECTION_PLUGINS': str(ROOT / 'playbooks/connection_plugins'),
+           'PYTHONPATH': str(ROOT), 'SP_OPS_RUN_DIR': str(run)}
+    result = subprocess.run([str(ROOT / '.venv/bin/ansible-playbook'), '-i', str(inventory), str(playbook)],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, umask=0o077)
     assert result.returncode == 0, result.stdout + result.stderr
     assert backup.verify_artifacts(Path(plan['store']) / plan['id'], plan)

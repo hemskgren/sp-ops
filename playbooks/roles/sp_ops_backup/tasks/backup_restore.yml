@@ -9,6 +9,7 @@
     stdin: "{{ sp_ops_backup_plan | to_json }}"
     expand_argument_vars: false
   delegate_to: localhost
+  connection: ansible.builtin.local
   become: false
   vars:
     ansible_become: false
@@ -107,6 +108,7 @@
              | to_json }}
         expand_argument_vars: false
       delegate_to: localhost
+      connection: ansible.builtin.local
       become: false
       vars:
         ansible_become: false
