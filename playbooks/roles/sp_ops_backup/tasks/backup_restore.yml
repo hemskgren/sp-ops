@@ -48,15 +48,15 @@
 
     - name: Stage the verified state checksum
       ansible.builtin.copy:
-        content: >-
-          {{ (sp_ops_backup_local.stdout | from_json)['state.tar.gz']
-             ~ '  state.tar.gz\n'
-             ~ (sp_ops_backup_local.stdout | from_json)['manifest.json']
-             ~ '  manifest.json\n' }}
+        content: |
+          {{ sp_ops_backup_checksums['state.tar.gz'] }}  state.tar.gz
+          {{ sp_ops_backup_checksums['manifest.json'] }}  manifest.json
         dest: "{{ sp_ops_backup_restore_stage.path }}/SHA256SUMS"
         owner: root
         group: root
         mode: '0600'
+      vars:
+        sp_ops_backup_checksums: "{{ sp_ops_backup_local.stdout | from_json }}"
       check_mode: false
       changed_when: false
 

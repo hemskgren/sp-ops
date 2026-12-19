@@ -5,6 +5,13 @@
   gather_facts: false
   any_errors_fatal: true
   tasks:
+    - name: Unlock the selected installation Vault credential
+      sp_ops_validate:
+        vault_credentials: true
+      register: sp_ops_vault
+      no_log: true
+      when: lookup('ansible.builtin.env', 'SP_OPS_VAULT_BECOME') == '1'
+
     - name: Validate the capability request and run guarded preflight
       sp_ops_validate:
         provision: true
@@ -20,6 +27,7 @@
         groups: sp_ops_provision_target
         ansible_become: >-
           {{ 'sudo_transport' in sp_ops_plan.selection.preflight.ssh }}
+        ansible_become_password: "{{ sp_ops_vault.password | default(omit) }}"
         sp_ops_selected_capability: >-
           {{ sp_ops_plan.selection.capabilities[0] }}
         sp_ops_ntp_servers: >-
@@ -59,6 +67,8 @@
           {{ sp_ops_plan.deployment | default({}) }}
         sp_ops_backup: "{{ sp_ops_plan.selection.backup | default({}) }}"
       changed_when: false
+      no_log: >-
+        {{ lookup('ansible.builtin.env', 'SP_OPS_VAULT_BECOME') == '1' }}
 
 - name: Provision the selected capability
   hosts: sp_ops_provision_target

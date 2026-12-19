@@ -7,8 +7,9 @@ import subprocess
 import pytest
 import yaml
 from ansible.template import Templar, trust_as_template
+from ansible.parsing.vault import VaultLib, VaultSecret
 
-from test_preflight import ansible_plugins, run_with_become_prompt, ssh_service  # noqa: F401
+from test_preflight import FIXTURE_REPLY, ansible_plugins, run_with_become_prompt, ssh_service  # noqa: F401
 from test_validation import ROOT, playbook_env, synthetic_installation, write
 
 MAKE = ["make", "provision", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-01", "CAPABILITIES=base"]
@@ -252,6 +253,53 @@ fi
     tasks = checkout / "playbooks/roles/sp_ops_base/tasks/main.yml"
     tasks.write_text(tasks.read_text().replace("/usr/bin/dpkg-query", str(query)).replace("/usr/bin/apt-get", str(apt)))
     return checkout
+
+
+@pytest.mark.parametrize("case", ["base-vault", "base-vault-wrong", "base-vault-unlock", "base-vault-agent"])
+def test_vault_backup_become(ssh_service, tmp_path, case):
+    route, public, _ = ssh_service
+    external = tmp_path / "external"
+    inventory = synthetic_installation(external, hosts={"node-01": {
+        "ansible_host": "127.0.0.1", "ansible_port": route.port, "ansible_user": route.user}})
+    enable(inventory, {"backup_create": True, "docker": True, "firewall": True})
+    installation = inventory.parent
+    (installation / "ssh").mkdir(mode=0o700)
+    write(installation / "ssh/known_hosts", f"[127.0.0.1]:{route.port} {public}")
+    write(installation / "application.yml", yaml.safe_dump({
+        "target": "node-01", "kind": "local", "hub_id": "example-hub", "instance": "unit-a",
+        "repository": "https://example.test/owner/application.git", "checkout": "/srv/example-app",
+        "version": {"commit": "1" * 40}}))
+    write(installation / "backup.yml", yaml.safe_dump({"target": "node-01", "project": "example-app",
+        "services": ["api"], "writers": ["api"], "volumes": {"data": ["main.db"]}}))
+    credentials = tmp_path / "credentials"
+    credentials.mkdir(mode=0o700)
+    vault_key = "fixture-vault-unlock"
+    write(credentials / "vault-password", vault_key if case != "base-vault-unlock" else "wrong-unlock")
+    (installation / "credentials").mkdir(mode=0o700)
+    password = FIXTURE_REPLY if case != "base-vault-wrong" else "wrong-sudo-fixture"
+    secret = VaultSecret(vault_key.encode())
+    encrypted = VaultLib([("default", secret)]).encrypt(yaml.safe_dump({"ansible_become_password": password}).encode(), secret)
+    write(installation / "credentials/node-01.vault.yml", encrypted.decode())
+    checkout = role_fixture(tmp_path, route.port, case)
+    # Exercise the real backup selection, Vault, preflight and guarded Ansible
+    # transport with an existing disposable role instead of application writes.
+    role = checkout / "playbooks/roles/sp_ops_backup/tasks/main.yml"
+    write(role, yaml.safe_dump([{"name": "Exercise the approved become path", "ansible.builtin.command": {
+        "argv": [str(tmp_path / "apt-get"), "--assume-yes", "a", "b", "c", "d", "acl"]}}]))
+    env = {**playbook_env(tmp_path, external, "node-01"), "CREDENTIALS_DIRECTORY": str(credentials)}
+    if case == "base-vault-agent":
+        env["SSH_AUTH_SOCK"] = str(tmp_path / "missing-agent")
+    result = subprocess.run(MAKE + ["CAPABILITIES=backup_create", "BACKUP_ID=20260101t020000z", "VAULT_BECOME=1"],
+                            cwd=checkout, env=env, text=True, capture_output=True, timeout=45)
+    output = result.stdout + result.stderr
+    assert password not in output and vault_key not in output
+    if case == "base-vault":
+        assert result.returncode == 0 and (tmp_path / "installed").is_file(), output
+    else:
+        assert result.returncode != 0 and not (tmp_path / "installed").exists(), output
+        if case in {"base-vault-unlock", "base-vault-agent"}:
+            assert not (tmp_path / "contacts").exists()
+
 
 @pytest.mark.parametrize("case", [
     "base-transfer", "base-transfer-interactive", "base-transfer-interrupt", "base-transfer-drift",

@@ -1120,6 +1120,30 @@ def provision_snapshot():
     return read_directory(Path(directory)) / "provision"
 
 
+def vault_become_password(loader, installation, target):
+    require(SLUG.fullmatch(target), "Select an exact host alias for Vault become.")
+    path = read_directory(installation / "credentials") / f"{target}.vault.yml"
+    try:
+        with open(path, encoding="ascii", opener=open_config_file) as stream:
+            mode = os.fstat(stream.fileno())
+            require(stat.S_ISREG(mode.st_mode) and not mode.st_mode & 0o077
+                    and mode.st_uid == os.getuid(), "Use a private installation Vault file owned by the operator.")
+            encrypted = stream.read()
+        require(encrypted.startswith("$ANSIBLE_VAULT;"), "The become credential must be an encrypted Ansible Vault file.")
+        with tempfile.TemporaryDirectory(prefix="sp-ops-vault-") as temporary:
+            snapshot = Path(temporary) / "credential.vault.yml"
+            snapshot.write_text(encrypted, encoding="ascii")
+            values = yaml.load(loader.get_text_file_contents(str(snapshot)), Loader=StaticYaml)
+    except (OSError, UnicodeError, AnsibleError, yaml.YAMLError, ValueError, RecursionError):
+        raise InvalidConfiguration("Cannot unlock the selected installation Vault credential.") from None
+    require(isinstance(values, dict) and set(values) == {"ansible_become_password"},
+            "The encrypted file must contain only ansible_become_password.")
+    password = values["ansible_become_password"]
+    require(isinstance(password, str) and password and not any(mark in password for mark in
+            ("\n", "\r", "\0", "{{", "{%", "{#")), "Use a literal, nonempty sudo password.")
+    return password
+
+
 class ActionModule(ActionBase):
     """Guard the transport before any preflight command can run."""
 
@@ -1130,6 +1154,17 @@ class ActionModule(ActionBase):
         result = super().run(tmp, task_vars)
         args = self._task.args
         try:
+            if args.get("vault_credentials", False):
+                result["_ansible_no_log"] = True
+                require(os.environ.get("SP_OPS_VAULT_BECOME") == "1"
+                        and os.environ.get("SP_OPS_CAPABILITIES") in {"backup_create", "backup_store"},
+                        "Vault become requires an explicit unattended backup operation.")
+                provision_snapshot()
+                install, _, _ = external_installation(os.environ.get("SP_OPS_ENV", ""),
+                    os.environ.get("SP_OPS_INSTALLATION", ""), os.environ.get("SP_OPS_LOCAL", ""))
+                result.update(changed=False, password=vault_become_password(
+                    self._loader, install, os.environ.get("SP_OPS_TARGET", "")))
+                return result
             provision = args.get("provision", False)
             dns_qualification = args.get("dns_qualification", False)
             require(type(dns_qualification) is bool,
@@ -1225,11 +1260,14 @@ class ActionModule(ActionBase):
                     pins = trust["pins"][0]["fingerprints"]
                     if provision:
                         require(len(set(pins)) == 1, "Provisioning requires one independently verified peer key.")
-                    # The CLI owns the prompt. Never source a password from
-                    # the external inventory, an environment variable or a file.
+                    # The CLI owns the prompt; only the separately unlocked
+                    # installation Vault may supply a noninteractive password.
                     become_password = ""
                     if context.CLIARGS.get("become_ask_pass"):
                         become_password = self._play_context.become_pass or ""
+                    elif os.environ.get("SP_OPS_VAULT_BECOME") == "1":
+                        become_password = task_vars.get("sp_ops_vault", {}).get("password", "")
+                        require(become_password, "Vault become requires the unlocked installation credential.")
                     report = run_preflight(self._shared_loader_obj.connection_loader, snapshot, target,
                                            effective[target], destinations[0], pins, become_password=become_password)
                     if provision and not report["prerequisite_errors"]:

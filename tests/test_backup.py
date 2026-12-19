@@ -103,6 +103,33 @@ def test_backup_manifest_integrity_and_storage(tmp_path, scope):
         backup.verify_artifacts(directory, plan)
 
 
+def test_native_restore_checksum_manifest(tmp_path, scope):
+    plan, _, _, _ = scope
+    directory = make_archive(tmp_path, scope)
+    checksums = backup.verify_artifacts(directory, plan)
+    receipt = directory / 'SHA256SUMS'
+    expected = receipt.read_bytes()
+    receipt.unlink()
+    tasks = yaml.safe_load((ROOT / 'playbooks/roles/sp_ops_backup/tasks/backup_restore.yml').read_text())
+    task = next(item for block in tasks if 'block' in block for item in block['block']
+                if item['name'] == 'Stage the verified state checksum')
+    task['ansible.builtin.copy'].pop('owner')
+    task['ansible.builtin.copy'].pop('group')
+    playbook = write(tmp_path / 'receipt.yml', yaml.safe_dump([{
+        'hosts': 'localhost', 'connection': 'ansible.builtin.local', 'gather_facts': False,
+        'vars': {'sp_ops_backup_local': {'stdout': json.dumps(checksums)},
+                 'sp_ops_backup_restore_stage': {'path': str(directory)}},
+        'tasks': [task],
+    }]))
+    env = {**os.environ, 'ANSIBLE_CONFIG': str(write(tmp_path / 'ansible.cfg', '')),
+           'ANSIBLE_HOME': str(tmp_path / 'ansible')}
+    result = subprocess.run([str(ROOT / '.venv/bin/ansible-playbook'), '-i', 'localhost,', str(playbook)],
+                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, umask=0o077)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert receipt.read_bytes() == expected
+    assert backup.verify_artifacts(directory, plan, state_only=True) == checksums
+
+
 def retained_fixture(root, scope, backup_id, **changes):
     plan, volumes, files, containers = scope
     historical = {**plan, 'id': backup_id, **changes}

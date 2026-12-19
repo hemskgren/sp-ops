@@ -314,7 +314,7 @@ configuration, certificates, firmware artifacts and logs are untouched.
 Restore does not create volumes or start services. Startup and independent
 health/data checks require explicit approval. Do not connect a recovered copy
 while another copy of the same identity can communicate with production.
-Initial live qualification remains outstanding.
+The initial live qualification used an existing deployed lab instance.
 
 ### Operations, storage and reporting
 
@@ -378,9 +378,37 @@ backup's `manifest.json`; no database or application-specific reader needed.
 After unattended SSH authentication and administrative authorization have
 been separately qualified, the same Make operations may run from a standard
 controller user systemd service and timer. Supply an approved external
-configuration and a dedicated local agent or other approved SSH identity;
-never store a sudo password in the unit. The following is an illustrative
-operator-managed service (substitute the actual absolute checkout path):
+configuration and an existing authorized Ed25519 key in the local SSH agent.
+Keep the key passphrase protected. The `VAULT_BECOME=1` option is available
+for backup creation and storage and is mutually exclusive with
+`ASK_BECOME_PASS=1`. Native execution accepts `provision --vault-become`
+with the same selection environment. The guarded launcher unlocks a
+host-specific encrypted file at `credentials/<target>.vault.yml` inside the
+selected external installation using the systemd `vault-password` credential.
+The file contains only `ansible_become_password`. It is never loaded as
+inventory or executed as a template. Restrict its permissions to `0600`.
+
+For a new installation, create the credential directory with mode `0700`.
+From the checkout, set `credential_dir` to that directory's absolute path
+and `target` to the approved host alias. The following Bash commands create
+the encrypted files without saving a plaintext password. Check that the
+destination files do not already exist before running them.
+
+```bash
+umask 077
+openssl rand -base64 48 | systemd-creds encrypt --user --name=vault-password \
+  - "$credential_dir/vault-password.cred"
+systemd-ask-password 'Managed host sudo password:' | \
+  .venv/bin/python -c 'import json,sys; print(json.dumps({"ansible_become_password": sys.stdin.read().rstrip("\n")}))' | \
+  .venv/bin/ansible-vault encrypt --vault-password-file \
+  <(systemd-creds decrypt --user --name=vault-password "$credential_dir/vault-password.cred" -) \
+  --output "$credential_dir/$target.vault.yml" -
+chmod 600 "$credential_dir/$target.vault.yml" "$credential_dir/vault-password.cred"
+```
+
+The following is an illustrative operator-managed service. Substitute the
+actual absolute checkout and encrypted credential paths and installation
+selection. Keep the service and timer outside the automation checkout.
 
 ```ini
 [Unit]
@@ -388,7 +416,9 @@ Description=Capture and store one application backup
 [Service]
 Type=oneshot
 WorkingDirectory=/path/to/sp-ops
-ExecStart=/bin/sh -ec 'id=$$(date -u +%%Y%%m%%dt%%H%%M%%Sz); make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID="$$id"; make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_store BACKUP_ID="$$id"'
+UMask=0077
+LoadCredentialEncrypted=vault-password:/path/to/credentials/vault-password.cred
+ExecStart=/bin/sh -ec 'id=$$(date -u +%%Y%%m%%dt%%H%%M%%Sz); make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID="$$id" VAULT_BECOME=1; make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_store BACKUP_ID="$$id" VAULT_BECOME=1'
 ```
 
 The matching `sp-ops-backup.timer` can use:
@@ -402,7 +432,51 @@ WantedBy=timers.target
 ```
 
 Approve the daily downtime and retention plan before enabling the timer.
-A service failure must be investigated rather than silently treated as a
-successful backup. Controller-local applications are outside the guarded
-managed-host path; the control node exclusion remains enforced. No timer is
-installed or enabled automatically.
+After starting or unlocking the existing agent, run `ssh-add -l` to confirm
+the approved identity is loaded and `systemctl --user import-environment
+SSH_AUTH_SOCK` to make its socket available to the user service. Repeat after
+reboot or agent replacement. The user manager must be running; a persistent
+timer may attempt a missed run before the key is unlocked. Investigate service
+failure using `systemctl --user status` and the private journal, then start the
+service after correcting authentication. Missing agent, Vault credential,
+or sudo access must fail before backup writes. Use `systemctl --user
+daemon-reload`, manually start the service to qualify it, then enable the
+timer with `systemctl --user enable --now sp-ops-backup.timer`.
+The encrypted systemd credential is scoped to the controller user and machine;
+maintain a separate operator-controlled recovery method for Vault unlocking.
+Controller-local applications are outside the guarded managed-host path;
+the control node exclusion remains enforced. SP-OPS does not install or
+enable timers automatically.
+
+### Initial live qualification and limits
+
+A guarded capture and transfer on a lab installation verified two enabled
+SQLite databases and three persistent MQTT broker files, the SHA-256 receipt,
+JSON manifest, restricted archive permissions and JSONL reporting. Declared
+writers resumed, and the application returned healthy. Certificate material,
+installation configuration and other excluded data were absent from the archive.
+Restore into the existing stopped deployment verified all five files against
+the archived hashes, checked both databases with `PRAGMA integrity_check`,
+and preserved the deployment configuration, credentials and certificates.
+All six enabled services became healthy; independent HTTPS and MQTT TLS
+checks passed. Host restore processing took approximately two seconds, with
+roughly five minutes of service interruption including operator prompts.
+
+A controller user service completed unattended capture and verified storage
+in approximately 66 seconds, using native Vault decryption, the existing
+SSH agent and password-protected sudo. Source retention removed one verified
+older set, while the two controller copies remained. Synthetic tests exercise
+retention above the storage limit, missing SSH agent, incorrect Vault unlock
+and incorrect sudo password. A daily timer was enabled; its first calendar
+trigger and post-reboot behavior remain to be qualified. The user manager
+must be active and the SSH key loaded. The intended daily schedule is a
+24-hour backup interval; missed runs, recovery time and retention need to be
+assessed against installation-specific recovery objectives.
+
+Recovery from total host loss on a fresh deployment remains to be verified.
+The application wrapper rejected a clean deployment preview when a stopped
+broker dependency was reported as exited; the existing deployment and
+original state were recovered before the successful state restore.
+Optional log backup, optional additional databases, independent off-site
+storage, and controller-loss recovery of external configuration and trust
+remain separate qualification items. The latter is tracked in issue #27.
