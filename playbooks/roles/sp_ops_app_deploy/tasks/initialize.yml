@@ -34,6 +34,8 @@
         chdir: "{{ sp_ops_application.checkout }}"
         expand_argument_vars: false
       become: false
+      vars:
+        ansible_become: false
       changed_when: true
       loop: "{{ sp_ops_app_deploy_config_files.results }}"
       when: not item.stat.exists and item.item.initialize is defined

@@ -69,6 +69,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   changed_when: false
   register: sp_ops_app_checkout_origin
@@ -83,6 +85,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   changed_when: false
   loop:
@@ -102,6 +106,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   changed_when: false
   register: sp_ops_app_checkout_status
@@ -116,6 +122,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   changed_when: false
   register: sp_ops_app_checkout_before
@@ -127,6 +135,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   changed_when: false
   register: sp_ops_app_checkout_branch
@@ -154,6 +164,8 @@
       - "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   changed_when: true
   when:
     - not ansible_check_mode
@@ -165,6 +177,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   changed_when: false
   when:
     - not ansible_check_mode
@@ -180,6 +194,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   changed_when: false
   register: sp_ops_app_checkout_tag
@@ -198,6 +214,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   changed_when: true
   when:
     - not ansible_check_mode
@@ -212,6 +230,8 @@
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   changed_when: false
   register: sp_ops_app_checkout_verified
