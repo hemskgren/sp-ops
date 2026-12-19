@@ -237,6 +237,7 @@ and exact database and broker state paths. Example (synthetic):
 target: node-01
 project: example-project
 services: [gateway, api, reports, monitor, broker]
+writers: [api, reports, monitor, broker]
 volumes:
   primary-data: [primary.db]
   reports-data: [reports.db]
@@ -257,7 +258,9 @@ certificates, keys, generated configuration and temporary files. Those are
 excluded by the exact file list. Other named volumes and bind-mounted files
 are outside scope. Only selected volume identities, their consumers and
 selected file paths are checked. The service list must match the running
-Compose services; a stopped optional service is never started implicitly.
+Compose services. Declare the writers explicitly; they must match the
+running containers with writable mounts of the selected volumes. A stopped
+optional service is never started implicitly.
 Optional logs are archived separately and are not restored into the
 application. The initial workflow assumes ordinary Docker local volumes under
 `/var/lib/docker` and SQLite. Other database backends or storage drivers need
@@ -267,9 +270,10 @@ separate qualification.
 
 Approve a maintenance window, ensure there is no in-flight provisioning or
 other mutating application operation, and confirm the exact installation and
-recovery access. The backup stops the declared running project cleanly through
+recovery access. The backup stops only the declared writers cleanly through
 standard Docker commands, captures the selected database and broker files,
-then resumes only the previously running containers, even when capture fails.
+then resumes those writers, even when capture fails. Other services remain
+running. Capture is refused while any selected volume has a running writer.
 A forced stop, unexpected running service or foreign selected-volume consumer
 rejects the backup. If SSH or the operating system interrupts the run, inspect
 and recover the exact project through its documented Compose start command

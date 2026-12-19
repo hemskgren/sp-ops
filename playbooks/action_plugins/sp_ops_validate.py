@@ -405,9 +405,9 @@ def backup_path(value):
 
 def backup_selection(install, target):
     values = read_yaml(install / "backup.yml")
-    required = {"target", "project", "services", "volumes"}
+    required = {"target", "project", "services", "writers", "volumes"}
     require(required <= values.keys() <= required | {"broker_state", "logs", "include_logs"},
-            "Declare target, project, services, database volumes and optional broker_state in backup.yml.")
+            "Declare target, project, services, writers, database volumes and optional broker_state in backup.yml.")
     require(values["target"] == target, "Backup target must match the selected host alias.")
     name = re.compile(r"[a-z0-9][a-z0-9_-]*")
     require(isinstance(values["project"], str) and name.fullmatch(values["project"]),
@@ -415,6 +415,9 @@ def backup_selection(install, target):
     services = values["services"]
     require(isinstance(services, list) and services and all(isinstance(s, str) and name.fullmatch(s) for s in services)
             and len(services) == len(set(services)), "Declare the unique enabled Compose services.")
+    writers = values["writers"]
+    require(isinstance(writers, list) and writers and all(isinstance(s, str) and s in services for s in writers)
+            and len(writers) == len(set(writers)), "Declare unique database and broker writers from the enabled services.")
     volumes = values["volumes"]
     broker = values.get("broker_state", {})
     for selected in (volumes, broker):

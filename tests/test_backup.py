@@ -34,7 +34,8 @@ def scope(tmp_path, monkeypatch):
     settings.chmod(0o600)
     plan = {'id': '20260101t020000z', 'environment': 'lab', 'installation': 'example-a',
             'owner': pwd.getpwuid(uid).pw_name, 'project': 'example-project',
-            'services': ['api', 'observations', 'monitor', 'broker'], 'logs': [], 'include_logs': False,
+            'services': ['api', 'observations', 'monitor', 'broker', 'gateway', 'web'],
+            'writers': ['api', 'observations', 'monitor', 'broker'], 'logs': [], 'include_logs': False,
             'volumes': {'primary': ['main.db'], 'reports': ['reports.db', 'legacy.db'],
                         'monitor': ['monitor.db']}, 'broker_state': {'broker': ['state.bin', 'security.json']},
             'application': {'kind': 'local', 'hub_id': 'example-hub', 'instance': 'unit-a',
@@ -61,6 +62,11 @@ def scope(tmp_path, monkeypatch):
     (checkout / 'firmware.zip').write_bytes(b'fixture-excluded-artifact')
     containers = [{'id': f'container-{name}', 'service': name, 'image': 'sha256:fixture', 'running': True, 'exit': 0}
                   for name in plan['services']]
+    mounted = dict(zip(plan['writers'], ('primary', 'reports', 'monitor', 'broker')))
+    for container in containers:
+        service = container['service']
+        container['mounts'] = ([{'Type': 'volume', 'Name': f"{plan['project']}_{mounted[service]}", 'RW': True}]
+                               if service in mounted else [{'Type': 'bind', 'RW': False}])
     return plan, volumes, {'.env': settings}, containers
 
 
@@ -178,6 +184,22 @@ def test_selected_volume_consumers_ignore_unrelated_mounts(scope, monkeypatch):
         backup.verify_consumers(plan, containers, volumes)
 
 
+def test_writers_match_selected_writable_volume_consumers(scope):
+    plan, _, _, containers = scope
+    backup.verify_writers(plan, containers)
+    with pytest.raises(ValueError, match='Declared writers'):
+        backup.verify_writers({**plan, 'writers': plan['writers'][:-1]}, containers)
+    with pytest.raises(ValueError, match='Declared writers'):
+        backup.verify_writers({**plan, 'writers': plan['writers'] + ['web']}, containers)
+    # A running stateless service accessing data read-only is not a writer.
+    web = next(c for c in containers if c['service'] == 'web')
+    web['mounts'].append({'Type': 'volume', 'Name': f"{plan['project']}_primary", 'RW': False})
+    backup.verify_writers(plan, containers)
+    web['mounts'][-1]['RW'] = True
+    with pytest.raises(ValueError, match='Declared writers'):
+        backup.verify_writers(plan, containers)
+
+
 def test_restore_failure_rolls_back_only_selected_files(tmp_path, scope, monkeypatch):
     plan, volumes, files, _ = scope
     archive = make_archive(tmp_path, scope)
@@ -224,10 +246,13 @@ def test_failed_capture_resumes_writers(tmp_path, scope, monkeypatch):
     def docker(operation, *args):
         nonlocal running
         operations.append(operation)
+        ids = args[2:] if operation == 'stop' else args
+        assert set(ids) == {c['id'] for c in containers if c['service'] in plan['writers']}
         running = operation == 'start'
 
     monkeypatch.setattr(backup, 'docker', docker)
-    monkeypatch.setattr(backup, 'project_containers', lambda plan: [{**c, 'running': running} for c in containers])
+    monkeypatch.setattr(backup, 'project_containers', lambda plan: [
+        {**c, 'running': running or c['service'] not in plan['writers']} for c in containers])
     monkeypatch.setattr(backup, 'write_state', lambda *args: (_ for _ in ()).throw(ValueError('capture failed')))
     with pytest.raises(ValueError, match='capture failed'):
         backup.create(plan)
@@ -249,6 +274,8 @@ def test_capture_resumes_services_and_separates_logs(tmp_path, scope, monkeypatc
     def docker(operation, *args):
         nonlocal running
         operations.append(operation)
+        ids = args[2:] if operation == 'stop' else args
+        assert set(ids) == {c['id'] for c in containers if c['service'] in plan['writers']}
         running = operation == 'start'
 
     def logs(command, stdout, **kwargs):
@@ -256,7 +283,8 @@ def test_capture_resumes_services_and_separates_logs(tmp_path, scope, monkeypatc
         stdout.write(b'synthetic log\n')
 
     monkeypatch.setattr(backup, 'docker', docker)
-    monkeypatch.setattr(backup, 'project_containers', lambda plan: [{**c, 'running': running} for c in containers])
+    monkeypatch.setattr(backup, 'project_containers', lambda plan: [
+        {**c, 'running': running or c['service'] not in plan['writers']} for c in containers])
     monkeypatch.setattr(backup.subprocess, 'run', logs)
     assert 'original services resumed' in backup.create(plan)
     assert operations == ['stop', 'start']
@@ -290,13 +318,13 @@ def test_versioned_private_jsonl_reporting(tmp_path, scope):
 
 def test_backup_selection_rejects_traversal_and_unrelated_files(tmp_path, scope):
     plan, _, _, _ = scope
-    external = {key: plan[key] for key in ('project', 'services', 'volumes', 'broker_state')}
+    external = {key: plan[key] for key in ('project', 'services', 'writers', 'volumes', 'broker_state')}
     external['target'] = 'node-01'
     file = tmp_path / 'backup.yml'
     file.write_text(yaml.safe_dump(external))
     file.chmod(0o600)
     assert validation.backup_selection(tmp_path, 'node-01')['volumes'] == plan['volumes']
-    for edit in ({'volumes': {'primary': ['../outside']}}, {'files': ['.env']}, {'broker_state': {'broker': ['runtime.key']}}, {'services': ['api', 'api']}, {'target': 'node-02'}):
+    for edit in ({'volumes': {'primary': ['../outside']}}, {'files': ['.env']}, {'broker_state': {'broker': ['runtime.key']}}, {'services': ['api', 'api']}, {'writers': ['unknown']}, {'target': 'node-02'}):
         file.write_text(yaml.safe_dump({**external, **edit}))
         with pytest.raises(validation.InvalidConfiguration):
             validation.backup_selection(tmp_path, 'node-01')
@@ -312,7 +340,7 @@ def test_native_backup_selection_and_required_id(tmp_path, scope):
     write(policy_path, yaml.safe_dump(policy))
     application = {**plan['application'], 'checkout': '/srv/example-app', 'target': 'node-01'}
     write(inventory.parent / 'application.yml', yaml.safe_dump(application))
-    settings = {key: plan[key] for key in ('project', 'services', 'volumes', 'broker_state')}
+    settings = {key: plan[key] for key in ('project', 'services', 'writers', 'volumes', 'broker_state')}
     write(inventory.parent / 'backup.yml', yaml.safe_dump({**settings, 'target': 'node-01'}))
     env = playbook_env(tmp_path, external, 'node-01')
     env['SP_OPS_CAPABILITIES'] = 'backup_create'

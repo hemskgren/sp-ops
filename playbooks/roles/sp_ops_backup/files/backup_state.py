@@ -62,7 +62,7 @@ def private_directory(path, uid):
 def identity(plan):
     # The target alias and address may change during recovery. Application and
     # installation identity and the approved source revision must agree.
-    return {key: plan[key] for key in ('environment', 'installation', 'project', 'services', 'volumes', 'broker_state')} | {
+    return {key: plan[key] for key in ('environment', 'installation', 'project', 'services', 'writers', 'volumes', 'broker_state')} | {
         'application': {key: plan['application'][key] for key in
                         ('kind', 'hub_id', 'instance', 'repository', 'checkout', 'version')},
         'backup_id': plan['id'], 'schema_version': 1,
@@ -127,11 +127,25 @@ def verify_consumers(plan, containers, volumes):
         full = f"{plan['project']}_{name}"
         consumers = set(docker('ps', '-aq', '--no-trunc', '--filter', f'volume={full}').splitlines())
         require(consumers <= approved, 'A selected volume is mounted by another Compose project.')
-    active = [container for container in containers if container['running']] or containers
-    mounted = {mount['Name'] for container in active for mount in container['mounts']
+    mounted = {mount['Name'] for container in containers for mount in container['mounts']
                if mount['Type'] == 'volume'}
     require({f"{plan['project']}_{name}" for name in volumes} <= mounted,
             'A selected volume is not mounted by this application project.')
+
+
+def writable_mounts(plan, containers):
+    selected = {f"{plan['project']}_{name}" for name in selected_volumes(plan)}
+    return {container['service']: {mount['Name'] for mount in container['mounts']
+                                  if mount['Type'] == 'volume' and mount['RW'] and mount['Name'] in selected}
+            for container in containers}
+
+
+def verify_writers(plan, running):
+    mounts = writable_mounts(plan, running)
+    require({service for service, volumes in mounts.items() if volumes} == set(plan['writers']),
+            'Declared writers differ from the running writable consumers of selected volumes.')
+    require(set().union(*mounts.values()) == {f"{plan['project']}_{name}" for name in selected_volumes(plan)},
+            'A selected volume has no running declared writer.')
 
 
 def check_database_file(path):
@@ -146,6 +160,7 @@ def check_create(plan):
             'Running Compose services differ from the enabled backup declaration.')
     volumes = project_volumes(plan)
     verify_consumers(plan, containers, volumes)
+    verify_writers(plan, running)
     for name, paths in plan['volumes'].items():
         for path in paths:
             check_database_file(state_file(volumes[name]['path'], path))
@@ -340,12 +355,17 @@ def create(plan):
     with tempfile.TemporaryDirectory(prefix='.backup-', dir=parent) as temp:
         stage = Path(temp) / plan['id']
         stage.mkdir(mode=0o700)
-        ids = [c['id'] for c in running]
+        ids = [c['id'] for c in running if c['service'] in plan['writers']]
+        original_ids = {c['id'] for c in running}
+        unaffected_ids = original_ids - set(ids)
         try:
             docker('stop', '--timeout', '60', *ids)
             stopped = project_containers(plan)
-            require(not any(c['running'] or c['exit'] not in (0, 130, 143) for c in stopped if c['id'] in ids)
-                    and not any(c['running'] for c in stopped), 'Writers did not stop cleanly.')
+            require({c['id'] for c in stopped if c['id'] in ids and not c['running'] and c['exit'] in (0, 130, 143)} == set(ids),
+                    'Writers did not stop cleanly.')
+            active = [c for c in stopped if c['running']]
+            require({c['id'] for c in active} == unaffected_ids and not any(writable_mounts(plan, active).values()),
+                    'A non-writer stopped or a selected volume still has an active writer.')
             verify_consumers(plan, stopped, volumes)
             require(project_volumes(plan) == volumes, 'Volume state changed while stopping writers.')
             write_state(stage / ARCHIVES[0], plan, volumes, running)
@@ -357,7 +377,7 @@ def create(plan):
             deadline = time.monotonic() + 60
             while True:
                 resumed = [c for c in project_containers(plan) if c['running']]
-                if {c['id'] for c in resumed} == set(ids) and all(c.get('health') in (None, 'healthy') for c in resumed):
+                if {c['id'] for c in resumed} == original_ids and all(c.get('health') in (None, 'healthy') for c in resumed):
                     break
                 require(time.monotonic() < deadline,
                         'Original services did not resume healthy; use the application recovery procedure.')
