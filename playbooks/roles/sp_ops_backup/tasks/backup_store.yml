@@ -94,3 +94,73 @@
     - name: Stop after backup storage failure
       ansible.builtin.fail:
         msg: Backup storage did not complete. Review the guarded run privately.
+
+- name: Apply retention after verified controller storage
+  when: not ansible_check_mode
+  block:
+    - name: Retain verified backup sets at the storage destination
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - "{{ sp_ops_backup_program }}"
+          - storage-retention
+        stdin: >-
+          {{ sp_ops_backup_plan | combine({'expected_checksums':
+             sp_ops_backup_remote.stdout | from_json}) | to_json }}
+        expand_argument_vars: false
+      delegate_to: localhost
+      connection: ansible.builtin.local
+      become: false
+      vars:
+        ansible_become: false
+      register: sp_ops_backup_storage_retention
+      failed_when: false
+      changed_when: >-
+        sp_ops_backup_storage_retention.rc == 0 and
+        (sp_ops_backup_storage_retention.stdout | from_json).pruned | length > 0
+      no_log: true
+
+    - name: Require destination retention verification before source pruning
+      ansible.builtin.assert:
+        that: sp_ops_backup_storage_retention.rc == 0
+        fail_msg: >-
+          Backup is stored. Destination retention failed:
+          {{ sp_ops_backup_storage_retention.stderr }}
+        success_msg: >-
+          Destination retention removed
+          {{ (sp_ops_backup_storage_retention.stdout | from_json).pruned
+             | length }}
+          verified backup sets.
+
+    - name: Retain source backups with verified retained destination copies
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ sp_ops_backup_program }}"
+          - source-retention
+        stdin: >-
+          {{ sp_ops_backup_plan | combine({'expected_checksums':
+             sp_ops_backup_remote.stdout | from_json, 'retained_destination':
+             (sp_ops_backup_storage_retention.stdout | from_json).retained})
+             | to_json }}
+        expand_argument_vars: false
+      register: sp_ops_backup_source_retention
+      failed_when: false
+      changed_when: >-
+        sp_ops_backup_source_retention.rc == 0 and
+        (sp_ops_backup_source_retention.stdout | from_json).pruned | length > 0
+      no_log: true
+
+    - name: Report source retention
+      ansible.builtin.assert:
+        that: sp_ops_backup_source_retention.rc == 0
+        fail_msg: >-
+          Backup is stored. Source retention failed:
+          {{ sp_ops_backup_source_retention.stderr }}
+        success_msg: >-
+          Source retention removed
+          {{ (sp_ops_backup_source_retention.stdout | from_json).pruned
+             | length }}
+          verified backup sets.

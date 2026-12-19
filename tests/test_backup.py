@@ -36,6 +36,7 @@ def scope(tmp_path, monkeypatch):
             'owner': pwd.getpwuid(uid).pw_name, 'project': 'example-project',
             'services': ['api', 'observations', 'monitor', 'broker', 'gateway', 'web'],
             'writers': ['api', 'observations', 'monitor', 'broker'], 'logs': [], 'include_logs': False,
+            'source_retention': 1, 'storage_retention': 30,
             'volumes': {'primary': ['main.db'], 'reports': ['reports.db', 'legacy.db'],
                         'monitor': ['monitor.db']}, 'broker_state': {'broker': ['state.bin', 'security.json']},
             'application': {'kind': 'local', 'hub_id': 'example-hub', 'instance': 'unit-a',
@@ -100,6 +101,77 @@ def test_backup_manifest_integrity_and_storage(tmp_path, scope):
         stream.write(b'corrupt')
     with pytest.raises(ValueError, match='checksum'):
         backup.verify_artifacts(directory, plan)
+
+
+def retained_fixture(root, scope, backup_id, **changes):
+    plan, volumes, files, containers = scope
+    historical = {**plan, 'id': backup_id, **changes}
+    folder = root / backup_id
+    folder.mkdir(mode=0o700)
+    backup.write_state(folder / 'state.tar.gz', historical, volumes, containers)
+    backup.write_checksums(folder, False, historical)
+    for path in folder.iterdir():
+        path.chmod(0o600)
+    return backup.verify_artifacts(folder, historical)
+
+
+def test_storage_retention_preserves_only_verified_sets_and_history(tmp_path, scope):
+    plan, _, _, _ = scope
+    root = Path(plan['store'])
+    root.mkdir(mode=0o700)
+    older = '20250101t020000z'
+    recent = '20251231t020000z'
+    # Historical application revisions remain eligible for retention.
+    retained_fixture(root, scope, older, application={**plan['application'], 'version': {'commit': '2' * 40}})
+    recent_checksums = retained_fixture(root, scope, recent)
+    checksums = retained_fixture(root, scope, plan['id'])
+    retained_fixture(root, scope, 'different-install', installation='other')
+    retained_fixture(root, scope, 'corrupt')
+    (root / 'corrupt' / 'state.tar.gz').write_bytes(b'corrupt')
+    retained_fixture(root, scope, 'extra-file')
+    (root / 'extra-file' / 'unrelated.txt').write_text('preserve')
+    (root / 'incomplete').mkdir(mode=0o700)
+    (root / 'link').symlink_to(root / recent, target_is_directory=True)
+    history = root / 'operations.jsonl'
+    history.write_text('{"status":"success"}\n')
+    plan['expected_checksums'] = checksums
+    result = backup.retain_backups(root, plan, os.getuid(), 2)
+    assert result['pruned'] == [older]
+    assert result['retained'] == {recent: recent_checksums, plan['id']: checksums}
+    assert result['skipped'] == 5
+    assert not (root / older).exists()
+    assert all((root / name).exists() for name in ('different-install', 'corrupt', 'extra-file', 'incomplete', 'link'))
+    assert history.read_text() == '{"status":"success"}\n'
+
+
+def test_source_retention_only_removes_matching_stored_backups(tmp_path, scope):
+    plan, _, _, _ = scope
+    root = tmp_path / 'source'
+    root.mkdir(mode=0o700)
+    matching = retained_fixture(root, scope, 'older-stored')
+    retained_fixture(root, scope, 'source-only')
+    retained_fixture(root, scope, 'mismatched')
+    checksums = retained_fixture(root, scope, plan['id'])
+    plan['expected_checksums'] = checksums
+    destination = {plan['id']: checksums, 'older-stored': matching, 'mismatched': {}}
+    result = backup.retain_backups(root, plan, os.getuid(), 1, destination)
+    assert result['pruned'] == ['older-stored']
+    assert not (root / 'older-stored').exists()
+    assert all((root / name).exists() for name in (plan['id'], 'source-only', 'mismatched'))
+
+
+def test_retention_rejects_failed_current_verification_before_removing_previous_backup(tmp_path, scope):
+    plan, _, _, _ = scope
+    root = tmp_path / 'retention'
+    root.mkdir(mode=0o700)
+    older = retained_fixture(root, scope, 'older')
+    checksums = retained_fixture(root, scope, plan['id'])
+    with pytest.raises(ValueError, match='changed before retention'):
+        backup.retain_backups(root, {**plan, 'expected_checksums': older}, os.getuid(), 1)
+    with pytest.raises(ValueError, match='not verified at the destination'):
+        backup.retain_backups(root, {**plan, 'expected_checksums': checksums}, os.getuid(), 1, {})
+    assert (root / 'older' / 'state.tar.gz').is_file()
+    assert backup.verify_artifacts(root / plan['id'], plan) == checksums
 
 
 def test_restore_replaces_only_selected_state(tmp_path, scope, monkeypatch):
@@ -323,8 +395,14 @@ def test_backup_selection_rejects_traversal_and_unrelated_files(tmp_path, scope)
     file = tmp_path / 'backup.yml'
     file.write_text(yaml.safe_dump(external))
     file.chmod(0o600)
-    assert validation.backup_selection(tmp_path, 'node-01')['volumes'] == plan['volumes']
-    for edit in ({'volumes': {'primary': ['../outside']}}, {'files': ['.env']}, {'broker_state': {'broker': ['runtime.key']}}, {'services': ['api', 'api']}, {'writers': ['unknown']}, {'target': 'node-02'}):
+    selected = validation.backup_selection(tmp_path, 'node-01')
+    assert selected['volumes'] == plan['volumes']
+    assert (selected['source_retention'], selected['storage_retention']) == (1, 30)
+    file.write_text(yaml.safe_dump({**external, 'source_retention': 3, 'storage_retention': 12}))
+    selected = validation.backup_selection(tmp_path, 'node-01')
+    assert (selected['source_retention'], selected['storage_retention']) == (3, 12)
+    for edit in ({'volumes': {'primary': ['../outside']}}, {'files': ['.env']}, {'broker_state': {'broker': ['runtime.key']}}, {'services': ['api', 'api']}, {'writers': ['unknown']}, {'target': 'node-02'},
+                 {'source_retention': 0}, {'storage_retention': -1}, {'source_retention': True}, {'storage_retention': '30'}):
         file.write_text(yaml.safe_dump({**external, **edit}))
         with pytest.raises(validation.InvalidConfiguration):
             validation.backup_selection(tmp_path, 'node-01')
@@ -359,6 +437,9 @@ def test_native_store_uses_private_archive_and_reporting(tmp_path, scope):
     for parent in (tmp_path, backup.REMOTE_ROOT, backup.REMOTE_ROOT / plan['environment'], directory.parent):
         parent.chmod(0o711)
     archive.rename(directory)
+    older = '20250101t020000z'
+    old_checksums = retained_fixture(directory.parent, scope, older)
+    backup.publish({**plan, 'id': older, 'expected_checksums': old_checksums}, directory.parent / older)
     run = tmp_path / 'run'
     run.mkdir(mode=0o700)
     # Keep the fixture local while inheriting the guarded play connection.
@@ -389,6 +470,8 @@ def test_native_store_uses_private_archive_and_reporting(tmp_path, scope):
     assert backup.verify_artifacts(Path(plan['store']) / plan['id'], plan)
     host_records = (directory.parent / 'operations.jsonl').read_text().splitlines()
     store_records = (Path(plan['store']) / 'operations.jsonl').read_text().splitlines()
-    assert json.loads(host_records[-1])['phase'] == 'host_verify'
-    assert json.loads(store_records[-1])['phase'] == 'storage_publish'
+    assert [json.loads(row)['phase'] for row in host_records] == ['host_verify', 'source_retention']
+    assert [json.loads(row)['phase'] for row in store_records] == ['storage_publish', 'storage_retention']
+    assert not (directory.parent / older).exists()
+    assert (Path(plan['store']) / older / 'state.tar.gz').is_file()
     assert 'fixture-credential' not in result.stdout + result.stderr

@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import pwd
+import re
 import shutil
 import sqlite3
 import stat
@@ -421,6 +422,101 @@ def publish(plan, source):
     return 'Backup stored and SHA-256 verified.'
 
 
+@contextmanager
+def storage_lock(plan):
+    store = safe_path(Path(plan['store']))
+    store.mkdir(mode=0o700, exist_ok=True)
+    private_directory(store, os.getuid())
+    with os.fdopen(os.open(store / '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+') as lock:
+        info = os.fstat(lock.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+                'Unsafe controller backup lock.')
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield store
+
+
+def verified_set(directory, plan, uid):
+    """Verify a historical backup using its own declaration and selected identity."""
+    private_directory(directory, uid)
+    manifest = safe_path(directory / MANIFEST)
+    require(manifest.is_file() and manifest.stat().st_uid == uid and not manifest.stat().st_mode & 0o077,
+            'Unsafe retention manifest.')
+    metadata = json.loads(manifest.read_text(encoding='utf-8'))
+    require(metadata['schema_version'] == 1 and metadata['backup_id'] == directory.name
+            and all(metadata[key] == plan[key] for key in ('environment', 'installation', 'project'))
+            and all(metadata['application'][key] == plan['application'][key]
+                    for key in ('kind', 'hub_id', 'instance', 'repository')),
+            'Backup does not belong to this installation and application.')
+    historical = {**plan, **{key: metadata[key] for key in
+                            ('services', 'writers', 'volumes', 'broker_state', 'application')}, 'id': directory.name}
+    checksums = verify_artifacts(directory, historical)
+    files = {'SHA256SUMS', *checksums}
+    require({path.name for path in directory.iterdir()} == files, 'Backup set has extra or missing files.')
+    for name in files:
+        info = (directory / name).lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1,
+                'Backup set contains an unsafe file.')
+    timestamp = datetime.fromisoformat(metadata['captured_at'])
+    require(timestamp.tzinfo is not None and timestamp.utcoffset() == timezone.utc.utcoffset(timestamp),
+            'Backup capture timestamp is not UTC.')
+    return timestamp, checksums
+
+
+def retain_backups(root, plan, uid, limit, destination=None):
+    # The current transfer must be present and fully verified before any
+    # deletion. A source may be removed only if its exact copy is retained at
+    # the destination, not merely because the same backup ID exists there.
+    current = root / plan['id']
+    verified_current = verified_set(current, plan, uid)
+    _, checksums = verified_current
+    require(checksums == plan['expected_checksums'], 'Stored backup changed before retention.')
+    if destination is not None:
+        require(destination.get(plan['id']) == checksums, 'The transferred backup is not verified at the destination.')
+    verified = {current.name: verified_current}
+    skipped = 0
+    for directory in root.iterdir():
+        if directory == current or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', directory.name):
+            continue
+        if not directory.is_dir() and not directory.is_symlink():
+            continue
+        try:
+            verified[directory.name] = verified_set(directory, plan, uid)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, tarfile.TarError):
+            skipped += 1
+    newest = sorted((name for name in verified if name != plan['id']),
+                    key=lambda name: (verified[name][0], name), reverse=True)
+    kept = {plan['id'], *newest[:limit - 1]}
+    eligible = []
+    for name in newest[limit - 1:]:
+        if destination is not None and destination.get(name) != verified[name][1]:
+            # Keep source-only backups and any mismatched remote copy intact.
+            kept.add(name)
+            continue
+        directory = root / name
+        try:
+            unchanged = verified_set(directory, plan, uid) == verified[name]
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, tarfile.TarError):
+            unchanged = False
+        if not unchanged:
+            skipped += 1
+            continue
+        retired = root / f'.retired-{name}'
+        require(not retired.exists() and not retired.is_symlink(), 'A previous retention cleanup needs review.')
+        eligible.append(name)
+    removed = []
+    for name in eligible:
+        directory = root / name
+        retired = root / f'.retired-{name}'
+        directory.rename(retired)
+        # Delete only the individually verified files, never a recursive tree.
+        for item in ('SHA256SUMS', *verified[name][1]):
+            (retired / item).unlink()
+        retired.rmdir()
+        removed.append(name)
+    return {'retained': {name: verified[name][1] for name in sorted(kept)},
+            'pruned': removed, 'skipped': skipped}
+
+
 def restore_destinations(plan):
     containers = project_containers(plan)
     require(not any(c['running'] for c in containers), 'Stop the application before restore.')
@@ -527,7 +623,15 @@ def run_operation(plan, operation):
         private_directory(directory, pwd.getpwnam(plan['owner']).pw_uid)
         result = verify_artifacts(directory, plan)
     elif operation == 'publish':
-        result = publish(plan, Path(sys.argv[2]))
+        with storage_lock(plan):
+            result = publish(plan, Path(sys.argv[2]))
+    elif operation == 'storage-retention':
+        with storage_lock(plan) as store:
+            result = retain_backups(store, plan, os.getuid(), plan['storage_retention'])
+    elif operation == 'source-retention':
+        with backup_lock(plan):
+            result = retain_backups(remote_parent(plan), plan, pwd.getpwnam(plan['owner']).pw_uid,
+                                    plan['source_retention'], destination=plan['retained_destination'])
     elif operation == 'local-restore':
         directory = Path(plan['store']) / plan['id']
         private_directory(directory.parent, os.getuid())
@@ -553,6 +657,8 @@ REPORT_PHASES = {
     'create': ('backup_create', 'host_create', False),
     'remote-store': ('backup_store', 'host_verify', False),
     'publish': ('backup_store', 'storage_publish', True),
+    'storage-retention': ('backup_store', 'storage_retention', True),
+    'source-retention': ('backup_store', 'source_retention', False),
     'local-restore': ('backup_restore', 'storage_verify', True),
     'restore': ('backup_restore', 'host_restore', False),
     'report-store-failure': ('backup_store', 'storage_transfer', True),

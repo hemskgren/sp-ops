@@ -406,7 +406,7 @@ def backup_path(value):
 def backup_selection(install, target):
     values = read_yaml(install / "backup.yml")
     required = {"target", "project", "services", "writers", "volumes"}
-    require(required <= values.keys() <= required | {"broker_state", "logs", "include_logs"},
+    require(required <= values.keys() <= required | {"broker_state", "logs", "include_logs", "source_retention", "storage_retention"},
             "Declare target, project, services, writers, database volumes and optional broker_state in backup.yml.")
     require(values["target"] == target, "Backup target must match the selected host alias.")
     name = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -439,7 +439,12 @@ def backup_selection(install, target):
     for path in logs:
         backup_path(path)
     require(type(values.get("include_logs", False)) is bool, "include_logs must be a YAML boolean.")
-    return {**values, "broker_state": broker, "logs": logs, "include_logs": values.get("include_logs", False)}
+    source_retention = values.get("source_retention", 1)
+    storage_retention = values.get("storage_retention", 30)
+    require(all(type(count) is int and count >= 1 for count in (source_retention, storage_retention)),
+            "source_retention and storage_retention must be positive integer backup counts.")
+    return {**values, "broker_state": broker, "logs": logs, "include_logs": values.get("include_logs", False),
+            "source_retention": source_retention, "storage_retention": storage_retention}
 
 
 def application_selection(install, target):

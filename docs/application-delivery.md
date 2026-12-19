@@ -248,6 +248,8 @@ logs:
   - runtime/gateway/logs
   - runtime/broker/logs
 include_logs: false
+source_retention: 1
+storage_retention: 30
 ```
 
 Declare every enabled database, including optional database-owning services
@@ -325,9 +327,19 @@ controller fetches the verified files over the existing guarded SSH piped
 transport and atomically publishes a verified directory with mode `0700`
 and files mode `0600`. Repeating a store accepts an identical verified bundle;
 a different bundle with the same ID is refused. Capture never replaces an
-existing ID. No automatic pruning or deletion of remote or stored backups is
-performed. Select and qualify storage retention and recovery objectives before
-unattended operation. The initial storage uses restricted access and SSH, no
+existing ID. Successful verified storage applies retention: the default is one
+source backup and 30 controller backups. Set `source_retention` and
+`storage_retention` in `backup.yml` to override these positive integer counts.
+Only complete, private, checksum-verified sets for the selected installation
+and application are eligible. Retention protects the transferred backup and
+keeps the most recently captured other verified sets up to the configured
+count. Source backups without an identical retained controller copy are kept,
+even above the configured count. Incomplete, corrupt, unrelated and unverified
+sets are preserved for review. Failed creation, transfer or destination
+verification does not prune previous backups. JSONL history is independent of
+archive retention; successful or failed retention runs append records without
+truncating earlier records. Check mode never prunes. Select and qualify recovery
+objectives before unattended operation. The initial storage uses restricted access and SSH, no
 additional archive encryption. Replace the storage/publish and retrieval
 step for a future object store; the capture format and restore do not change.
 
