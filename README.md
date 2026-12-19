@@ -39,6 +39,7 @@ before approving a time policy change.
 Review [host DNS caching](docs/dns-caching.md) before approving resolver policy.
 Review [security updates and host logging](docs/updates-logging.md) before approving those policies.
 Review [host firewall and Docker](docs/docker-firewall.md) before approving container infrastructure.
+Review [application source and certificate delivery](docs/application-delivery.md) before approving application delivery.
 
 ## Guide
 

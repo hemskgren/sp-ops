@@ -12,6 +12,11 @@ sp_ops_firewall_chain:
   - -A DOCKER-USER -i docker0 -j RETURN
   - -A DOCKER-USER -i br-+ -j RETURN
   - -A DOCKER-USER -j DROP
+sp_ops_firewall_desired_chain: >-
+  {{ sp_ops_firewall_chain[:-1]
+     + (sp_ops_firewall_application_rules | default([])
+        if item.binary == '/usr/sbin/iptables' else [])
+     + sp_ops_firewall_chain[-1:] }}
 sp_ops_firewall_rollback_stages:
   - before-logging
   - before

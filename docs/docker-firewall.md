@@ -29,8 +29,19 @@ allows established traffic and traffic originating on ordinary Docker
 bridges, then drops other forwarded traffic. Docker retains its ordinary
 network isolation rules. The Docker service requires UFW and checks the
 presence of the guard at startup. Default bridge publication binds to
-127.0.0.1. Explicit wildcard publication is outside the initial policy;
-external ingress must remain blocked by the firewall. Host networking,
+127.0.0.1. Explicit IPv4 TCP ingress for published container ports can be
+enabled in the installation inventory with both of these settings:
+
+```yaml
+sp_ops_firewall_application_ports: [443, 8883]
+sp_ops_firewall_application_sources: [192.0.2.0/24]
+```
+
+Apply the firewall capability explicitly after reviewing the published ports.
+The guard matches the pre-DNAT published port, approved IPv4 source and
+Docker bridge destination. Docker still evaluates its own forwarding rules.
+Omitting both settings retains default-deny ingress. IPv6 remains default-deny.
+Host networking,
 macvlan, privileged containers, custom bridge naming and globally routed
 container IPv6 are outside the qualified initial scope. Root and Docker
 administrators can change network policy and must use reviewed deployments.

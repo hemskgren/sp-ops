@@ -1,0 +1,114 @@
+---
+- name: Verify the selected application checkout
+  ansible.builtin.include_role:
+    name: sp_ops_app_checkout
+    tasks_from: verify.yml
+
+- name: Require each approved command to be a tracked executable
+  ansible.builtin.command:
+    argv: [/usr/bin/git, ls-files, --error-unmatch, --, "{{ item }}"]
+    chdir: "{{ sp_ops_application.checkout }}"
+  become: false
+  vars:
+    ansible_become: false
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_application_deployment.executables }}"
+
+- name: Inspect the approved application executables
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item }}"
+    follow: false
+  loop: "{{ sp_ops_application_deployment.executables }}"
+  register: sp_ops_app_deploy_executables
+
+- name: Reject symlinked or writable application executables
+  ansible.builtin.assert:
+    that:
+      - item.stat.isreg | default(false)
+      - item.stat.xusr
+      - item.stat.pw_name == sp_ops_application_owner
+      - not item.stat.wgrp
+      - not item.stat.woth
+    fail_msg: Review the selected executable in the pinned source checkout.
+  loop: "{{ sp_ops_app_deploy_executables.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Require configuration paths to be ignored by Git
+  ansible.builtin.command:
+    argv: [/usr/bin/git, check-ignore, --quiet, --, "{{ item.path }}"]
+    chdir: "{{ sp_ops_application.checkout }}"
+  become: false
+  vars:
+    ansible_become: false
+  check_mode: false
+  changed_when: false
+  loop: "{{ sp_ops_application_deployment.configuration }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Inspect configuration directories
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item }}"
+    follow: false
+  loop: "{{ sp_ops_application_deployment.directories }}"
+  register: sp_ops_app_deploy_directories
+
+- name: Reject unsafe configuration directory paths
+  ansible.builtin.assert:
+    that: >-
+      not item.stat.exists
+      or (item.stat.isdir | default(false)
+          and item.stat.pw_name == sp_ops_application_owner
+          and not item.stat.wgrp and not item.stat.woth)
+    fail_msg: Review application directory ownership and symlinks.
+  loop: "{{ sp_ops_app_deploy_directories.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Inspect configuration files without showing their contents
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item.path }}"
+    follow: false
+    checksum_algorithm: sha256
+  loop: "{{ sp_ops_application_deployment.configuration }}"
+  register: sp_ops_app_deploy_config_files
+  no_log: true
+
+- name: Require private configuration files or an approved initial operation
+  ansible.builtin.assert:
+    that: >-
+      (not item.stat.exists and not sp_ops_app_deploy_require_settings)
+      or (item.stat.isreg | default(false)
+          and item.stat.pw_name == sp_ops_application_owner
+          and item.stat.mode == '0600')
+    fail_msg: Initialize the application or review existing file permissions.
+  loop: "{{ sp_ops_app_deploy_config_files.results }}"
+  no_log: true
+
+- name: Read existing private configuration for literal identity checks
+  ansible.builtin.slurp:
+    src: "{{ sp_ops_application.checkout }}/{{ item.item.path }}"
+  loop: "{{ sp_ops_app_deploy_config_files.results }}"
+  when: item.stat.exists
+  register: sp_ops_app_deploy_config_contents
+  no_log: true
+
+- name: Require existing settings to agree with the approved configuration
+  ansible.builtin.assert:
+    that: >-
+      matches == [item.1.value]
+      or (not sp_ops_app_deploy_require_settings and
+          (matches == [] or (matches | length == 1 and
+           item.1.key in (item.0.item.item.replace_settings | default([])))))
+    fail_msg: An existing setting conflicts or a required setting is missing.
+  vars:
+    matches: >-
+      {{ (item.0.content | default('') | b64decode)
+         | regex_findall('(?m)^[ \t]*(?:export[ \t]+)?' ~ item.1.key
+                         ~ '[ \t]*=(.*)$') }}
+  loop: >-
+    {{ sp_ops_app_deploy_config_contents.results
+       | subelements('item.item.settings') }}
+  no_log: true

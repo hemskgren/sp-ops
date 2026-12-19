@@ -29,8 +29,14 @@ scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$scratch"
+# Only show the executable and validated arguments, never the environment.
+printf 'Ansible command:'
+for argument in "$checkout/.venv/bin/ansible-playbook" -i localhost, "$checkout/playbooks/$operation.yml" "$@"; do
+    printf " '%s'" "$(printf '%s' "$argument" | sed "s/'/'\\\\''/g")"
+done
+printf '\n'
 env -i "PATH=$PATH" LC_ALL=C.UTF-8 "PYTHONPATH=$checkout" \
-    "HOME=${HOME-}" "XDG_CONFIG_HOME=${XDG_CONFIG_HOME-}" \
+    "HOME=${HOME-}" \
     "SP_OPS_LOCAL=${SP_OPS_LOCAL-}" "SP_OPS_ENV=${SP_OPS_ENV-}" \
     "SP_OPS_INSTALLATION=${SP_OPS_INSTALLATION-}" "SP_OPS_TARGET=${SP_OPS_TARGET-}" \
     "SP_OPS_CAPABILITIES=${SP_OPS_CAPABILITIES-}" \

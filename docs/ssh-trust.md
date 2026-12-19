@@ -78,6 +78,11 @@ personal SSH config are outside the guarded transport. Keep private keys
 outside the checkout and never transfer them to the host. See
 [host preflight](getting-started.md#inspect-a-prepared-host).
 
+Run `ssh-add -l` in the same terminal that will run Make. A new SSH shell
+or tmux window may lack the existing agent environment. If no agent is
+available, start one with `eval "$(ssh-agent -s)"`, then use `ssh-add` with
+the existing approved key path and enter its passphrase privately.
+
 ## Handle changed host keys
 
 Treat an unknown key or mismatch as a stop condition on connection. When

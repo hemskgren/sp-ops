@@ -1,0 +1,84 @@
+---
+- name: Inspect Ubuntu Git package state
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, --show, "--showformat=${db:Status-Status}", git]
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_git_package
+  failed_when: sp_ops_git_package.rc not in [0, 1]
+
+- name: Preview and install the missing Git prerequisite
+  when: sp_ops_git_package.stdout != 'installed'
+  environment:
+    LC_ALL: C
+  block:
+    - name: Simulate the Git transaction with existing Ubuntu APT metadata
+      ansible.builtin.command:
+        argv: [/usr/bin/apt-get, --simulate, --no-upgrade, --no-remove,
+               --no-install-recommends, install, git]
+      check_mode: false
+      changed_when: false
+      register: sp_ops_git_simulation
+
+    - name: Require only the approved Git package transaction
+      ansible.builtin.assert:
+        that:
+          - "'git' in sp_ops_git_install_names"
+          - >-
+            sp_ops_git_install_names | difference(sp_ops_git_allowed_packages)
+            | length == 0
+          - >-
+            sp_ops_git_configure_names | difference(sp_ops_git_install_names)
+            | length == 0
+          - >-
+            sp_ops_git_simulation.stdout_lines
+            | select('match', '^Remv |^Inst [^ ]+ [^ (]') | list | length == 0
+        fail_msg: >-
+          Review unexpected Git dependencies, package removals, upgrades
+          or pending package operations before continuing.
+      vars:
+        sp_ops_git_allowed_packages: [git, git-man, liberror-perl]
+        sp_ops_git_install_names: >-
+          {{ sp_ops_git_simulation.stdout
+             | regex_findall('(?m)^Inst ([^ ]+) ') }}
+        sp_ops_git_configure_names: >-
+          {{ sp_ops_git_simulation.stdout
+             | regex_findall('(?m)^Conf ([^ ]+) ') }}
+      changed_when: ansible_check_mode
+
+    - name: Report the approved Git package transaction
+      ansible.builtin.debug:
+        msg: >-
+          {{ sp_ops_git_simulation.stdout_lines
+             | select('match', '^Inst |^Conf ') | list }}
+
+    - name: Install Git through Ubuntu APT
+      ansible.builtin.apt:
+        name: git
+        state: present
+        install_recommends: false
+        force_apt_get: true
+        fail_on_autoremove: true
+      when: not ansible_check_mode
+
+- name: Verify the installed Git package
+  ansible.builtin.command:
+    argv: [/usr/bin/dpkg-query, --show,
+           "--showformat=${db:Status-Status} ${Version}", git]
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_git_verified
+  failed_when: >-
+    sp_ops_git_verified.rc != 0
+    or sp_ops_git_verified.stdout is not match('^installed ')
+  when: not ansible_check_mode or sp_ops_git_package.stdout == 'installed'
+
+- name: Verify the Git executable
+  ansible.builtin.command:
+    argv: [/usr/bin/git, --version]
+  become: false
+  check_mode: false
+  changed_when: false
+  when: not ansible_check_mode or sp_ops_git_package.stdout == 'installed'

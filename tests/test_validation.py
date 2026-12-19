@@ -73,12 +73,12 @@ def test_discovery_priority_and_literal_dotenv(tmp_path, monkeypatch):
     checkout.mkdir()
     external = tmp_path / "external configuration"
     override = tmp_path / "override"
-    default = tmp_path / "xdg"
-    default.mkdir()
+    default = tmp_path / "home"
+    (default / "github").mkdir(parents=True)
     synthetic_installation(external)
     synthetic_installation(override, "other", "install")
-    synthetic_installation(default / "sp-ops", "other", "install")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(default))
+    synthetic_installation(default / "github" / "sp-ops-local", "other", "install")
+    monkeypatch.setenv("HOME", str(default))
     assert validation.external_installation("other", "install", "", checkout)[0].is_relative_to(default)
     config = write(checkout / ".env", f'SP_OPS_LOCAL="{external}" # literal path\n'
                    "SP_OPS_DEFAULT_ENV=lab\nSP_OPS_DEFAULT_INSTALLATION=example-a\n")
@@ -254,6 +254,31 @@ def test_docker_requires_enabled_firewall():
     assert validation.validate_policy(values, "lab", "example-a", "docker")
     values["sp_ops_capabilities"]["docker"] = False
     assert validation.validate_policy(values, "lab", "example-a", "firewall")
+
+
+@pytest.mark.parametrize("ports,sources,valid", [
+    ([], [], True), ([443, 8883], ["192.0.2.0/24", "198.51.100.1/32"], True),
+    ([443], [], False), ([], ["192.0.2.0/24"], False),
+    ([True], ["192.0.2.0/24"], False), ([65536], ["192.0.2.0/24"], False),
+    ([443, 443], ["192.0.2.0/24"], False), ([443], ["0.0.0.0/0"], False),
+    ([443], ["192.0.2.1/24"], False), ([443], ["2001:db8::/32"], False),
+    ([443], ["192.0.2.0/24 -j ACCEPT"], False),
+])
+def test_firewall_application_ingress_policy(ports, sources, valid):
+    values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
+              "sp_ops_installation": "example-a", "sp_ops_capabilities": {"firewall": True},
+              "sp_ops_firewall_allow_ssh_from_anywhere": True,
+              "sp_ops_firewall_application_ports": ports, "sp_ops_firewall_application_sources": sources}
+    if valid:
+        assert validation.validate_policy(values, "lab", "example-a", "firewall")
+        rules = validation.firewall_application_rules(values)
+        assert len(rules) == len(ports) * len(sources) * 2
+        if rules:
+            assert rules[0] == ("-A DOCKER-USER -s 192.0.2.0/24 -o docker0 -p tcp -m conntrack "
+                                "--ctstate DNAT --ctorigdstport 443 --ctdir ORIGINAL -j RETURN")
+    else:
+        with pytest.raises(validation.InvalidConfiguration, match="[Aa]pplication ingress"):
+            validation.validate_policy(values, "lab", "example-a", "firewall")
 
 
 @pytest.mark.parametrize("key", ["sp_ops_docker_log_max_size_mb", "sp_ops_docker_log_max_files"])

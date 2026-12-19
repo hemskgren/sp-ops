@@ -21,6 +21,9 @@ MAKE = ["make", "provision", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-0
     (["CAPABILITIES=missing"], {}, "Unknown, blank or duplicate"),
     (["CAPABILITIES=admin_access"], {"admin_access": True}, "unavailable"),
     (["CAPABILITIES=docker"], {"docker": True}, "firewall capability"),
+    (["CAPABILITIES=application_checkout"], {"application_checkout": True}, "Cannot read application.yml"),
+    (["CAPABILITIES=application_deploy"], {"application_deploy": True}, "Enable and independently apply Docker and firewall"),
+    (["CAPABILITIES=git"], {}, "disabled in this installation"),
     ([], {}, "disabled in this installation"),
     (["TARGET=all"], {"base": True}, "Broad, empty and implicit targets"),
     (["TARGET=managed_hosts"], {"base": True}, "exact alias"),
@@ -62,6 +65,24 @@ def test_ufw_status_checks_routed_policy(ansible_plugins, routed, rejected):
     result = {"rc": 0, "stdout": f"Status: active\nDefault: deny (incoming), allow (outgoing), {routed} (routed)"}
     templar = Templar(variables={"sp_ops_firewall_effective": result})
     assert templar.evaluate_conditional(trust_as_template(tasks[0]["failed_when"])) is rejected
+
+
+@pytest.mark.parametrize("family", ["iptables", "ip6tables"])
+def test_application_ingress_chain_remains_default_deny(ansible_plugins, family):
+    directory = ROOT / "playbooks/roles/sp_ops_firewall"
+    policy = yaml.safe_load((directory / "vars/main.yml").read_text())
+    task = next(t for t in yaml.safe_load((directory / "tasks/verify.yml").read_text())
+                if t["name"] == "Verify exact Docker user-chain policy in both IP families")
+    rule = ("-A DOCKER-USER -s 192.0.2.0/24 -o br-+ -p tcp -m conntrack "
+            "--ctstate DNAT --ctorigdstport 443 --ctdir ORIGINAL -j RETURN")
+    expected = policy["sp_ops_firewall_chain"][:-1] + ([rule] if family == "iptables" else []) + policy["sp_ops_firewall_chain"][-1:]
+    variables = {**policy, **task["vars"], "item": {"binary": f"/usr/sbin/{family}"},
+                 "sp_ops_firewall_application_rules": [rule]}
+    variables = {k: trust_as_template(v) if isinstance(v, str) else v for k, v in variables.items()}
+    for chain, rejected in [(expected, False), (expected[:-1], True),
+                            (expected[:-1] + ["-A DOCKER-USER -j ACCEPT", expected[-1]], True)]:
+        templar = Templar(variables={**variables, "sp_ops_firewall_chain_effective": {"rc": 0, "stdout_lines": chain}})
+        assert templar.evaluate_conditional(trust_as_template(task["failed_when"])) is rejected
 
 
 @pytest.mark.parametrize("prefix", ["ufw", "ufw6"])
@@ -118,6 +139,28 @@ def test_container_package_transaction_guards(ansible_plugins, capability, trans
         conditions = [conditions]
     templar = Templar(variables=variables)
     assert all(templar.evaluate_conditional(trust_as_template(c)) for c in conditions) is accepted
+
+
+@pytest.mark.parametrize("transaction, accepted", [
+    ("Inst git (2.53 Ubuntu [amd64])\nConf git (2.53 Ubuntu [amd64])", True),
+    ("Inst liberror-perl (0.17 Ubuntu [all])\nInst git-man (2.53 Ubuntu [all])\n"
+     "Inst git (2.53 Ubuntu [amd64])\nConf liberror-perl (0.17 Ubuntu [all])\n"
+     "Conf git-man (2.53 Ubuntu [all])\nConf git (2.53 Ubuntu [amd64])", True),
+    ("Inst git (2.53 Ubuntu [amd64])\nInst unrelated (1.0 Ubuntu [amd64])", False),
+    ("Inst git (2.53 Ubuntu [amd64])\nInst git-man [2.52] (2.53 Ubuntu [all])", False),
+    ("Inst git (2.53 Ubuntu [amd64])\nRemv unrelated [1.0]", False),
+    ("Inst git (2.53 Ubuntu [amd64])\nConf unrelated (1.0 Ubuntu [amd64])", False),
+])
+def test_git_package_transaction_guard(ansible_plugins, transaction, accepted):
+    tasks = yaml.safe_load((ROOT / "playbooks/roles/sp_ops_git/tasks/main.yml").read_text())
+    task = next(item for item in tasks[1]["block"] if item["name"] ==
+                "Require only the approved Git package transaction")
+    variables = {**task["vars"], "sp_ops_git_simulation": {"stdout": transaction,
+                                                         "stdout_lines": transaction.splitlines()}}
+    variables = {key: trust_as_template(value) if isinstance(value, str) else value
+                 for key, value in variables.items()}
+    templar = Templar(variables=variables)
+    assert all(templar.evaluate_conditional(trust_as_template(c)) for c in task["ansible.builtin.assert"]["that"]) is accepted
 
 
 @pytest.mark.parametrize("case", [

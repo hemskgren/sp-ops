@@ -1,0 +1,37 @@
+---
+- name: Execute the approved application command
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/usr/bin/env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+          'LC_ALL=C.UTF-8', 'HOME=/root',
+          'DOCKER_HOST=unix:///var/run/docker.sock',
+          'GIT_CONFIG_COUNT=1', 'GIT_CONFIG_KEY_0=safe.directory',
+          'GIT_CONFIG_VALUE_0=' ~ sp_ops_application.checkout]
+         + sp_ops_application_deployment.commands[sp_ops_app_deploy_action] }}
+    chdir: "{{ sp_ops_application.checkout }}"
+    expand_argument_vars: false
+  register: sp_ops_app_deploy_command
+  changed_when: sp_ops_app_deploy_action != 'status'
+  failed_when: false
+  no_log: true
+
+- name: Stop if the application command did not succeed
+  ansible.builtin.assert:
+    that: sp_ops_app_deploy_command.rc | default(-1) == 0
+    fail_msg: >-
+      The approved application {{ sp_ops_app_deploy_action }} command failed
+      (exit {{ sp_ops_app_deploy_command.rc | default(-1) }}).
+      Review the application command diagnostics privately before retrying.
+
+- name: Confirm the application wrapper selected the approved identity
+  ansible.builtin.assert:
+    that: item in sp_ops_app_deploy_command.stdout_lines
+    fail_msg: The application wrapper did not confirm the approved identity.
+  loop:
+    - "Target:       {{ sp_ops_application.instance }}"
+    - "Role:         {{ sp_ops_application.kind }}"
+    - "Hub ID:       {{ sp_ops_application.hub_id }}"
+    - >-
+      Environment:  {{ sp_ops_application.checkout
+      }}/{{ sp_ops_application_deployment.configuration[0].path }}
+  when: sp_ops_app_deploy_action in ['check', 'preview']

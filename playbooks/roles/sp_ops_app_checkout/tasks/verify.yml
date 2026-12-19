@@ -1,0 +1,66 @@
+---
+- name: Inspect application checkout and Git metadata
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - /srv
+    - "{{ sp_ops_application.checkout }}"
+    - "{{ sp_ops_application.checkout }}/.git"
+  register: sp_ops_app_checkout_checkout
+
+- name: Require a prepared operator-owned checkout
+  ansible.builtin.assert:
+    that:
+      - item.stat.isdir | default(false)
+      - item.stat.pw_name == ('root' if item.item == '/srv'
+                              else sp_ops_application_owner)
+      - not item.stat.wgrp
+      - not item.stat.woth
+    fail_msg: Apply the approved source checkout before certificate delivery.
+  loop: "{{ sp_ops_app_checkout_checkout.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Verify the checkout origin and revision before file delivery
+  ansible.builtin.command:
+    argv: "{{ ['/usr/bin/git'] + item.args }}"
+    chdir: "{{ sp_ops_application.checkout }}"
+  environment:
+    GIT_CONFIG_GLOBAL: /dev/null
+    GIT_CONFIG_NOSYSTEM: "1"
+    GIT_CONFIG_COUNT: "0"
+    GIT_TERMINAL_PROMPT: "0"
+  become: false
+  vars:
+    ansible_become: false
+  check_mode: false
+  changed_when: false
+  loop:
+    - args: [remote, get-url, origin]
+      expected: "{{ sp_ops_application.repository }}"
+    - args: [rev-parse, --verify, HEAD]
+      expected: "{{ sp_ops_application.version.commit }}"
+    - args: [rev-parse, --show-toplevel]
+      expected: "{{ sp_ops_application.checkout }}"
+    - args: [rev-parse, --absolute-git-dir]
+      expected: "{{ sp_ops_application.checkout }}/.git"
+  register: sp_ops_app_checkout_checkout_check
+  failed_when: >-
+    sp_ops_app_checkout_checkout_check.rc != 0
+    or sp_ops_app_checkout_checkout_check.stdout != item.expected
+
+- name: Require a clean tracked application checkout before execution
+  ansible.builtin.command:
+    argv: [/usr/bin/git, status, --porcelain, --untracked-files=no]
+    chdir: "{{ sp_ops_application.checkout }}"
+  environment: "{{ sp_ops_app_checkout_git_environment }}"
+  become: false
+  vars:
+    ansible_become: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_app_checkout_verify_status
+  failed_when: >-
+    sp_ops_app_checkout_verify_status.rc != 0
+    or sp_ops_app_checkout_verify_status.stdout != ''

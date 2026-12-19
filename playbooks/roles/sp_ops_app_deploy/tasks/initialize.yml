@@ -1,0 +1,97 @@
+---
+- name: Inspect all application configuration before initialization
+  ansible.builtin.include_tasks: inspect.yml
+  vars:
+    sp_ops_app_deploy_require_settings: false
+
+- name: Report the configuration initialization preview
+  ansible.builtin.debug:
+    msg: >-
+      Missing configuration files are created only on apply. Existing
+      credentials and unrelated settings are preserved. Only explicitly
+      selected non-secret replacements are allowed; other conflicts abort.
+  when: ansible_check_mode
+
+- name: Create the approved initial application configuration
+  when: not ansible_check_mode
+  block:
+    - name: Create missing private configuration directories
+      ansible.builtin.file:
+        path: "{{ sp_ops_application.checkout }}/{{ item.item }}"
+        state: directory
+        owner: "{{ sp_ops_application_owner }}"
+        mode: "0700"
+      loop: "{{ sp_ops_app_deploy_directories.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: not item.stat.exists
+
+    - name: Invoke the existing application initializer only for a new file
+      ansible.builtin.command:
+        argv: >-
+          {{ ['/usr/bin/flock', '--nonblock', sp_ops_application.checkout,
+              '/usr/bin/env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+              'LC_ALL=C.UTF-8'] + item.item.initialize }}
+        chdir: "{{ sp_ops_application.checkout }}"
+        expand_argument_vars: false
+      become: false
+      vars:
+        ansible_become: false
+      changed_when: true
+      loop: "{{ sp_ops_app_deploy_config_files.results }}"
+      when: not item.stat.exists and item.item.initialize is defined
+      no_log: true
+
+    - name: Transfer the approved private initial configuration only once
+      ansible.builtin.copy:
+        src: >-
+          {{ lookup('ansible.builtin.env', 'SP_OPS_RUN_DIR')
+             }}/provision/{{ item.item.source }}
+        dest: "{{ sp_ops_application.checkout }}/{{ item.item.path }}"
+        owner: "{{ sp_ops_application_owner }}"
+        mode: "0600"
+        force: false
+      loop: "{{ sp_ops_app_deploy_config_files.results }}"
+      when: not item.stat.exists and item.item.source is defined
+      no_log: true
+
+    - name: Create missing non-secret settings files without replacing them
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ sp_ops_application.checkout }}/{{ item.item.path }}"
+        owner: "{{ sp_ops_application_owner }}"
+        mode: "0600"
+        force: false
+      loop: "{{ sp_ops_app_deploy_config_files.results }}"
+      when: >-
+        not item.stat.exists and item.item.source is not defined
+        and item.item.initialize is not defined
+      no_log: true
+
+    - name: Verify generated configuration before adding approved settings
+      ansible.builtin.include_tasks: inspect.yml
+      vars:
+        sp_ops_app_deploy_require_settings: false
+
+    - name: Apply missing or explicitly replaceable non-secret settings
+      ansible.builtin.lineinfile:
+        path: "{{ sp_ops_application.checkout }}/{{ item.0.item.item.path }}"
+        line: "{{ item.1.key }}={{ item.1.value }}"
+        regexp: "^[ \\t]*(?:export[ \\t]+)?{{ item.1.key }}[ \\t]*="
+        insertafter: EOF
+        create: false
+        mode: "0600"
+      loop: >-
+        {{ sp_ops_app_deploy_config_contents.results
+           | subelements('item.item.settings') }}
+      when: >-
+        (item.0.content | b64decode
+         | regex_findall('(?m)^[ \t]*(?:export[ \t]+)?' ~ item.1.key
+                         ~ '[ \t]*=(.*)$')) == []
+        or item.1.key in (item.0.item.item.replace_settings | default([]))
+      no_log: true
+
+    - name: Verify the initialized configuration and Hub identity
+      ansible.builtin.include_tasks: inspect.yml
+      vars:
+        sp_ops_app_deploy_require_settings: true
