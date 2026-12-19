@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 .PHONY: help setup test lint validate validate-ssh preflight preflight-interactive provision qualify-dns
 
-unexport ENV INSTALLATION TARGET CAPABILITIES CHECK ASK_BECOME_PASS TIME_ACTION
+unexport ENV INSTALLATION TARGET CAPABILITIES CHECK ASK_BECOME_PASS VAULT_BECOME TIME_ACTION BACKUP_ID
 
 override selection_example := ENV=lab INSTALLATION=example-a TARGET=node-01
 override provision_example := $(selection_example) CAPABILITIES=base CHECK=1
@@ -28,7 +28,9 @@ help:
 	    'External root: ~/github/sp-ops-local (override SP_OPS_LOCAL in the environment or .env).' \
 	    'Provision and qualify-dns require explicit ENV, INSTALLATION, TARGET and CAPABILITIES.' \
 	    'Provision: CHECK=0|1, ASK_BECOME_PASS=0|1; TIME_ACTION=stage|activate|verify with time_sync.' \
+	    'Unattended backup: VAULT_BECOME=1 with the selected installation Vault and systemd credential.' \
 	    'Application operations: git, application_checkout, application_initialize, application_certificates, application_deploy.' \
+	    'Backup operations: backup_create, backup_store, backup_restore (require BACKUP_ID=...). ' \
 	    'Validation accepts an optional comma-separated CAPABILITIES list.' \
 	    'Preflight requires one exact host; validation and SSH readiness accept named groups.'
 
@@ -69,7 +71,9 @@ validate validate-ssh preflight preflight-interactive:
 
 provision: export SP_OPS_CHECK := $(value CHECK)
 provision: export SP_OPS_ASK_BECOME_PASS := $(value ASK_BECOME_PASS)
+provision: export SP_OPS_VAULT_BECOME := $(value VAULT_BECOME)
 provision: export SP_OPS_TIME_ACTION := $(value TIME_ACTION)
+provision: export SP_OPS_BACKUP_ID := $(value BACKUP_ID)
 provision:
 	@test -n "$$SP_OPS_ENV" && test -n "$$SP_OPS_INSTALLATION" && \
 	    test -n "$$SP_OPS_TARGET" && test -n "$$SP_OPS_CAPABILITIES" || { \
@@ -77,6 +81,13 @@ provision:
 	        'Usage: make provision ENV=... INSTALLATION=... TARGET=... CAPABILITIES=...' \
 	        'Example: make provision $(provision_example)'; exit 2; \
 	}
+	@case "$$SP_OPS_CAPABILITIES:$$SP_OPS_BACKUP_ID" in \
+	    backup_create:|backup_store:|backup_restore:) \
+	        printf '%s\n' 'BACKUP_ID is required for backup operations.' \
+	            'Example: make provision $(selection_example) CAPABILITIES=backup_create BACKUP_ID=20260101t020000z CHECK=1'; exit 2 ;; \
+	    backup_create:*|backup_store:*|backup_restore:*|*:) ;; \
+	    *) printf '%s\n' 'BACKUP_ID is only used for backup operations.'; exit 2 ;; \
+	esac
 	@case "$$SP_OPS_TIME_ACTION:$$SP_OPS_CAPABILITIES" in \
 	    :*|stage:time_sync|activate:time_sync|verify:time_sync) ;; \
 	    *) printf '%s\n' 'TIME_ACTION accepts stage, activate or verify with CAPABILITIES=time_sync.' >&2; exit 2 ;; \
@@ -85,9 +96,14 @@ provision:
 	    [01]:[01]|[01]:|:[01]|:) ;; \
 	    *) printf '%s\n' 'CHECK and ASK_BECOME_PASS accept only 0 or 1.' >&2; exit 2 ;; \
 	esac; \
+	case "$$SP_OPS_VAULT_BECOME:$$SP_OPS_ASK_BECOME_PASS" in \
+	    :*|0:*|1:|1:0) ;; \
+	    *) printf '%s\n' 'VAULT_BECOME accepts 0 or 1 and cannot be combined with ASK_BECOME_PASS=1.' >&2; exit 2 ;; \
+	esac; \
 	set -- provision; \
 	if [ "$$SP_OPS_CHECK" = 1 ]; then set -- "$$@" --check; fi; \
 	if [ "$$SP_OPS_ASK_BECOME_PASS" = 1 ]; then set -- "$$@" --ask-become-pass; fi; \
+	if [ "$$SP_OPS_VAULT_BECOME" = 1 ]; then set -- "$$@" --vault-become; fi; \
 	/bin/sh playbooks/validate-local.sh "$$@"
 
 qualify-dns: export SP_OPS_ASK_BECOME_PASS := $(value ASK_BECOME_PASS)

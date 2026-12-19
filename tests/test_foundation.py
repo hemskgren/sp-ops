@@ -67,7 +67,8 @@ def test_git_exclusions(tmp_path, monkeypatch):
         "environments/lab/inventory/hosts.yml", "inventories/live/hosts.yml",
         "group_vars/all.yml", "host_vars/node.yml", "secrets/data.yml",
         "ssh/known_hosts", "id_ed25519", "signing.key", "identity.pem",
-        ".vault_pass", "vault.yml", "backups/export", "logs/run.log",
+        ".vault_pass", "vault.yml", "node-01.vault.yml", "vault-password.cred",
+        "credentials/data.yml", "backups/export", "logs/run.log",
     ]
     public = [".env.example", "uv.lock", "requirements.yml"] + [
         str(path.relative_to(ROOT)) for path in EXAMPLES.rglob("*.yml")

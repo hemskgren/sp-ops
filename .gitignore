@@ -68,9 +68,12 @@ id_ecdsa*
 *.pfx
 *.pub
 pki/
+credentials/
 secrets/
 secrets.*
 *.vault
+*.vault.yml
+*.cred
 .vault*
 vault*
 *.kdbx

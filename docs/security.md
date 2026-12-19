@@ -47,10 +47,13 @@ qualification.
 
 Preflight's sudo check revalidates the destination before a fresh SSH
 connection and uses the same trust snapshot and policy. Facts are collected
-without escalation. Ansible prompts for a sudo password only when the
-operator selects interactive preflight. The password stays in memory and
-is passed through Ansible's sudo plugin. The check runs only `id -u` as root
-and ignores sudo timestamps.
+without escalation. Ansible prompts when interactive sudo is selected.
+For unattended backup creation and storage, an explicitly selected encrypted
+host-specific Vault file is unlocked by a private systemd credential. The
+password stays in memory and is passed through Ansible's sudo plugin. The
+check runs only `id -u` as root and ignores sudo timestamps. Vault input is
+kept separate from inventory and the credential tasks suppress output.
+See [daily scheduling](application-delivery.md#daily-scheduling).
 
 ## Trust and access
 

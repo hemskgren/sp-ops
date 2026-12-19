@@ -218,3 +218,265 @@ cloning/fetching. Certificate preview validates the full local bundle and
 inspects the remote checkout; absent directories are planned without writing
 them. Apply verifies installed file hashes and ownership. Offline checks and
 focused synthetic tests do not establish live deployment qualification.
+
+## Application database and broker backup
+
+OPS-004 separates `backup_create`, `backup_store` and `backup_restore`.
+Enable and select each independently. The scope is the enabled application
+SQLite databases and explicitly named persistent broker state files.
+Certificates, private certificate keys, installation settings, firmware
+artifacts, and other application files are outside this backup. A separately
+managed external configuration backup remains necessary for controller loss
+(issue #27).
+
+Declare `backup.yml` beside `application.yml` in the external installation.
+Use the actual Compose project labels, enabled services, logical named volumes
+and exact database and broker state paths. Example (synthetic):
+
+```yaml
+target: node-01
+project: example-project
+services: [gateway, api, reports, monitor, broker]
+writers: [api, reports, monitor, broker]
+volumes:
+  primary-data: [primary.db]
+  reports-data: [reports.db]
+  monitor-data: [monitor.db]
+broker_state:
+  broker-data: [messages.db, security.json, initialized]
+logs:
+  - runtime/gateway/logs
+  - runtime/broker/logs
+include_logs: false
+source_retention: 1
+storage_retention: 30
+```
+
+Declare every enabled database, including optional database-owning services
+when selected. The broker map is optional for deployments without a broker.
+Select only the broker's durable message persistence, authentication state and
+any required initialization marker. Broker volumes may also contain staged
+certificates, keys, generated configuration and temporary files. Those are
+excluded by the exact file list. Other named volumes and bind-mounted files
+are outside scope. Only selected volume identities, their consumers and
+selected file paths are checked. The service list must match the running
+Compose services. Declare the writers explicitly; they must match the
+running containers with writable mounts of the selected volumes. A stopped
+optional service is never started implicitly.
+Optional logs are archived separately and are not restored into the
+application. The initial workflow assumes ordinary Docker local volumes under
+`/var/lib/docker` and SQLite. Other database backends or storage drivers need
+separate qualification.
+
+### Consistency, security and restore prerequisites
+
+Approve a maintenance window, ensure there is no in-flight provisioning or
+other mutating application operation, and confirm the exact installation and
+recovery access. The backup stops only the declared writers cleanly through
+standard Docker commands, captures the selected database and broker files,
+then resumes those writers, even when capture fails. Other services remain
+running. Capture is refused while any selected volume has a running writer.
+A forced stop, unexpected running service or foreign selected-volume consumer
+rejects the backup. If SSH or the operating system interrupts the run, inspect
+and recover the exact project through its documented Compose start command
+before retrying. Do not run concurrent deployments, maintenance or direct
+Docker changes during either operation.
+
+Declared SQLite databases and any associated journal/WAL sidecars are captured
+together with the selected broker state while all writers are stopped. Shared
+memory files are transient and excluded. After services resume, the archive
+is checked against the exact declaration and `PRAGMA integrity_check` is run
+on disposable database copies. Symlinks, hardlinks, special files, and unsafe
+archive paths are refused for selected data. File contents, tokens and
+credentials are never printed. Broker authentication state, databases and
+optional logs can contain sensitive information; retain restrictive permissions.
+
+The archive is standard `tar.gz`, with a versioned JSON manifest and
+`SHA256SUMS`. The manifest records installation and application identity,
+selected Git revision, captured container image IDs and revisions, selected
+Compose volume labels and database/broker file declarations, UTC capture time,
+and archive byte sizes/checksums. It supports ordinary `jq`/`sha256sum`
+inspection without a catalog database. Retain the compatible source/image
+revisions separately. Review mixed image builds before restoration.
+
+Restore requires an already deployed, compatible and stopped application
+with valid certificates, appropriate configuration, matching Compose volume
+identities and no concurrent writers. The matching checkout must be present.
+The archive is verified locally and after guarded transfer. All archive
+paths and SQLite databases are checked before destination writes. Only the
+selected database and broker files are replaced, retaining original data in
+private temporary locations until verification succeeds. Old selected SQLite
+sidecars absent from the archive are removed to prevent stale journal replay.
+If replacement fails, the original selected files are restored where possible;
+if rollback fails the private recovery files are retained for review. Numeric
+ownership and permissions are preserved. Other volume files, installation
+configuration, certificates, firmware artifacts and logs are untouched.
+Restore does not create volumes or start services. Startup and independent
+health/data checks require explicit approval. Do not connect a recovered copy
+while another copy of the same identity can communicate with production.
+The initial live qualification used an existing deployed lab instance.
+
+### Operations, storage and reporting
+
+Enable the relevant capability flags in `inventory/group_vars/all.yml` and
+choose one new backup ID per capture. The default destination is the private
+`backups/` directory within the selected external installation on the
+controller. The application host stages the bundle under
+`/var/lib/sp-ops/backups/<environment>/<installation>/<backup-id>/`. The
+controller fetches the verified files over the existing guarded SSH piped
+transport and atomically publishes a verified directory with mode `0700`
+and files mode `0600`. Repeating a store accepts an identical verified bundle;
+a different bundle with the same ID is refused. Capture never replaces an
+existing ID. Successful verified storage applies retention: the default is one
+source backup and 30 controller backups. Set `source_retention` and
+`storage_retention` in `backup.yml` to override these positive integer counts.
+Only complete, private, checksum-verified sets for the selected installation
+and application are eligible. Retention protects the transferred backup and
+keeps the most recently captured other verified sets up to the configured
+count. Source backups without an identical retained controller copy are kept,
+even above the configured count. Incomplete, corrupt, unrelated and unverified
+sets are preserved for review. Failed creation, transfer or destination
+verification does not prune previous backups. JSONL history is independent of
+archive retention; successful or failed retention runs append records without
+truncating earlier records. Check mode never prunes. Select and qualify recovery
+objectives before unattended operation. The initial storage uses restricted access and SSH, no
+additional archive encryption. Replace the storage/publish and retrieval
+step for a future object store; the capture format and restore do not change.
+
+```sh
+make validate ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID=20260101t020000z CHECK=1
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID=20260101t020000z ASK_BECOME_PASS=1
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_store BACKUP_ID=20260101t020000z ASK_BECOME_PASS=1
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_restore BACKUP_ID=20260101t020000z CHECK=1 ASK_BECOME_PASS=1
+```
+
+`CHECK=1` for capture inspects the project without stopping services.
+Storage preview verifies the source without fetching. Restore preview
+transfers the state archive into a private temporary directory, validates
+integrity, destination prerequisites and contents, then removes the staging
+directory without persistent application writes. Normal restore requires
+specific approval. Native equivalents use the same selection environment,
+`SP_OPS_BACKUP_ID`, and `sh playbooks/validate-local.sh provision` with
+`--check` or `--ask-become-pass` where applicable.
+
+Each normal operation writes a versioned JSONL record to `operations.jsonl`
+in the host installation backup directory and/or controller backup directory.
+The phase identifies host capture/source verification, storage publish or
+verification, or host restore and controller restore outcome. Records include
+`schema_version`, `operation`, `phase`, `environment`, `installation`,
+`instance`, `backup_id`, UTC `timestamp`, `status`, `duration_seconds`,
+`archive_size_bytes` (null if unavailable), `integrity_verified` and sanitized
+`failure` (null on success). No archive contents, credentials or command
+output are included. Check-mode operations do not append records. Connection
+loss or an unsafe/unavailable report directory can prevent local reporting;
+inspect the guarded run privately. Use `jq` on the JSONL stream or each
+backup's `manifest.json`; no database or application-specific reader needed.
+
+### Daily scheduling
+
+After unattended SSH authentication and administrative authorization have
+been separately qualified, the same Make operations may run from a standard
+controller user systemd service and timer. Supply an approved external
+configuration and an existing authorized Ed25519 key in the local SSH agent.
+Keep the key passphrase protected. The `VAULT_BECOME=1` option is available
+for backup creation and storage and is mutually exclusive with
+`ASK_BECOME_PASS=1`. Native execution accepts `provision --vault-become`
+with the same selection environment. The guarded launcher unlocks a
+host-specific encrypted file at `credentials/<target>.vault.yml` inside the
+selected external installation using the systemd `vault-password` credential.
+The file contains only `ansible_become_password`. It is never loaded as
+inventory or executed as a template. Restrict its permissions to `0600`.
+
+For a new installation, create the credential directory with mode `0700`.
+From the checkout, set `credential_dir` to that directory's absolute path
+and `target` to the approved host alias. The following Bash commands create
+the encrypted files without saving a plaintext password. Check that the
+destination files do not already exist before running them.
+
+```bash
+umask 077
+openssl rand -base64 48 | systemd-creds encrypt --user --name=vault-password \
+  - "$credential_dir/vault-password.cred"
+systemd-ask-password 'Managed host sudo password:' | \
+  .venv/bin/python -c 'import json,sys; print(json.dumps({"ansible_become_password": sys.stdin.read().rstrip("\n")}))' | \
+  .venv/bin/ansible-vault encrypt --vault-password-file \
+  <(systemd-creds decrypt --user --name=vault-password "$credential_dir/vault-password.cred" -) \
+  --output "$credential_dir/$target.vault.yml" -
+chmod 600 "$credential_dir/$target.vault.yml" "$credential_dir/vault-password.cred"
+```
+
+The following is an illustrative operator-managed service. Substitute the
+actual absolute checkout and encrypted credential paths and installation
+selection. Keep the service and timer outside the automation checkout.
+
+```ini
+[Unit]
+Description=Capture and store one application backup
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/sp-ops
+UMask=0077
+LoadCredentialEncrypted=vault-password:/path/to/credentials/vault-password.cred
+ExecStart=/bin/sh -ec 'id=$$(date -u +%%Y%%m%%dt%%H%%M%%Sz); make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID="$$id" VAULT_BECOME=1; make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_store BACKUP_ID="$$id" VAULT_BECOME=1'
+```
+
+The matching `sp-ops-backup.timer` can use:
+
+```ini
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Approve the daily downtime and retention plan before enabling the timer.
+After starting or unlocking the existing agent, run `ssh-add -l` to confirm
+the approved identity is loaded and `systemctl --user import-environment
+SSH_AUTH_SOCK` to make its socket available to the user service. Repeat after
+reboot or agent replacement. The user manager must be running; a persistent
+timer may attempt a missed run before the key is unlocked. Investigate service
+failure using `systemctl --user status` and the private journal, then start the
+service after correcting authentication. Missing agent, Vault credential,
+or sudo access must fail before backup writes. Use `systemctl --user
+daemon-reload`, manually start the service to qualify it, then enable the
+timer with `systemctl --user enable --now sp-ops-backup.timer`.
+The encrypted systemd credential is scoped to the controller user and machine;
+maintain a separate operator-controlled recovery method for Vault unlocking.
+Controller-local applications are outside the guarded managed-host path;
+the control node exclusion remains enforced. SP-OPS does not install or
+enable timers automatically.
+
+### Initial live qualification and limits
+
+A guarded capture and transfer on a lab installation verified two enabled
+SQLite databases and three persistent MQTT broker files, the SHA-256 receipt,
+JSON manifest, restricted archive permissions and JSONL reporting. Declared
+writers resumed, and the application returned healthy. Certificate material,
+installation configuration and other excluded data were absent from the archive.
+Restore into the existing stopped deployment verified all five files against
+the archived hashes, checked both databases with `PRAGMA integrity_check`,
+and preserved the deployment configuration, credentials and certificates.
+All six enabled services became healthy; independent HTTPS and MQTT TLS
+checks passed. Host restore processing took approximately two seconds, with
+roughly five minutes of service interruption including operator prompts.
+
+A controller user service completed unattended capture and verified storage
+in approximately 66 seconds, using native Vault decryption, the existing
+SSH agent and password-protected sudo. Source retention removed one verified
+older set, while the two controller copies remained. Synthetic tests exercise
+retention above the storage limit, missing SSH agent, incorrect Vault unlock
+and incorrect sudo password. A daily timer was enabled; its first calendar
+trigger and post-reboot behavior remain to be qualified. The user manager
+must be active and the SSH key loaded. The intended daily schedule is a
+24-hour backup interval; missed runs, recovery time and retention need to be
+assessed against installation-specific recovery objectives.
+
+Recovery from total host loss on a fresh deployment remains to be verified.
+The application wrapper rejected a clean deployment preview when a stopped
+broker dependency was reported as exited; the existing deployment and
+original state were recovered before the successful state restore.
+Optional log backup, optional additional databases, independent off-site
+storage, and controller-loss recovery of external configuration and trust
+remain separate qualification items. The latter is tracked in issue #27.

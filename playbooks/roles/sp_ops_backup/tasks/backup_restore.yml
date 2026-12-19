@@ -1,0 +1,116 @@
+---
+- name: Verify the selected stored archive locally
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -c
+      - "{{ sp_ops_backup_program }}"
+      - local-restore
+    stdin: "{{ sp_ops_backup_plan | to_json }}"
+    expand_argument_vars: false
+  delegate_to: localhost
+  connection: ansible.builtin.local
+  become: false
+  vars:
+    ansible_become: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_backup_local
+  failed_when: false
+  no_log: true
+
+- name: Require a verified stored backup before restore transfer
+  ansible.builtin.assert:
+    that: sp_ops_backup_local.rc == 0
+    fail_msg: "{{ sp_ops_backup_local.stderr }}"
+
+- name: Transfer and verify the selected backup for recovery
+  block:
+    - name: Create a private remote recovery staging directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: sp-ops-restore-
+      check_mode: false
+      changed_when: false
+      register: sp_ops_backup_restore_stage
+
+    - name: Transfer the selected state archive and JSON manifest privately
+      ansible.builtin.copy:
+        src: "{{ sp_ops_backup.store }}/{{ sp_ops_backup.id }}/{{ item }}"
+        dest: "{{ sp_ops_backup_restore_stage.path }}/{{ item }}"
+        owner: root
+        group: root
+        mode: '0600'
+      check_mode: false
+      changed_when: false
+      no_log: true
+      loop: [state.tar.gz, manifest.json]
+
+    - name: Stage the verified state checksum
+      ansible.builtin.copy:
+        content: |
+          {{ sp_ops_backup_checksums['state.tar.gz'] }}  state.tar.gz
+          {{ sp_ops_backup_checksums['manifest.json'] }}  manifest.json
+        dest: "{{ sp_ops_backup_restore_stage.path }}/SHA256SUMS"
+        owner: root
+        group: root
+        mode: '0600'
+      vars:
+        sp_ops_backup_checksums: "{{ sp_ops_backup_local.stdout | from_json }}"
+      check_mode: false
+      changed_when: false
+
+    - name: Verify or restore state without starting services
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ sp_ops_backup_program }}"
+          - "{{ 'check-restore' if ansible_check_mode else 'restore' }}"
+          - "{{ sp_ops_backup_restore_stage.path }}"
+        stdin: "{{ sp_ops_backup_plan | to_json }}"
+        expand_argument_vars: false
+      check_mode: false
+      changed_when: not ansible_check_mode
+      register: sp_ops_backup_restored
+      failed_when: false
+      no_log: true
+
+    - name: Report the restore result
+      ansible.builtin.assert:
+        that: sp_ops_backup_restored.rc == 0
+        fail_msg: "{{ sp_ops_backup_restored.stderr }}"
+        success_msg: >-
+          {{ sp_ops_backup_restored.stdout | from_json
+             if sp_ops_backup_restored.rc == 0 else '' }}
+  always:
+    - name: Remove the private recovery staging directory
+      ansible.builtin.file:
+        path: "{{ sp_ops_backup_restore_stage.path }}"
+        state: absent
+      check_mode: false
+      changed_when: false
+      when: sp_ops_backup_restore_stage.path is defined
+
+    - name: Record the restore outcome at the backup store
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - "{{ sp_ops_backup_program }}"
+          - report-restore-result
+        stdin: >-
+          {{ sp_ops_backup_plan | combine({'outcome': {
+             'status': 'success' if sp_ops_backup_restored.rc | default(1) == 0
+                       else 'failure',
+             'failure': none if sp_ops_backup_restored.rc | default(1) == 0
+                        else 'Restore or transfer failed; see guarded run.'}})
+             | to_json }}
+        expand_argument_vars: false
+      delegate_to: localhost
+      connection: ansible.builtin.local
+      become: false
+      vars:
+        ansible_become: false
+      changed_when: false
+      when: not ansible_check_mode

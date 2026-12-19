@@ -87,7 +87,7 @@ assert command[0] == "/usr/bin/sudo" and "-k" in command
 assert command[command.index("-u") + 1] == "root"
 shell = command[command.index("-u") + 2:][:3]
 assert shell[0:2] == ["/bin/sh", "-c"]
-if case.startswith("base-") and case not in {"base-interactive", "base-transfer-interactive"}:
+if case.startswith("base-") and case not in {"base-interactive", "base-transfer-interactive", "base-vault", "base-vault-wrong"}:
     assert "-n" in command
 assert {FIXTURE_REPLY!r} not in os.environ["SSH_ORIGINAL_COMMAND"]
 if case not in ("passwordless", "base-apply", "base-plan-reject", "base-route-drift", "base-no-python",

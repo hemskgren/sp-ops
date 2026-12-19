@@ -43,6 +43,9 @@ CAPABILITIES = {
     "application_certificates": True,
     "application_initialize": True,
     "application_deploy": True,
+    "backup_create": True,
+    "backup_store": True,
+    "backup_restore": True,
 }
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
@@ -274,6 +277,9 @@ def validate_policy(values, environment, installation, requested):
     if "application_deploy" in selected:
         require(enabled.get("docker") and enabled.get("firewall"),
                 "Enable and independently apply Docker and firewall before application deployment.")
+    if {"backup_create", "backup_restore"} & set(selected):
+        require(enabled.get("docker") and enabled.get("firewall"),
+                "Enable and independently apply Docker and firewall before application backup or restore.")
     if "dns_caching" in selected:
         retention = values.get("sp_ops_dns_stale_retention_seconds", 0)
         require(type(retention) is int and 0 <= retention <= 3600,
@@ -387,6 +393,58 @@ def local_command(command, message, **kwargs):
 
 APPLICATION_CAPABILITIES = {"application_checkout", "application_certificates",
                             "application_initialize", "application_deploy"}
+BACKUP_CAPABILITIES = {"backup_create", "backup_store", "backup_restore"}
+
+
+def backup_path(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._/-]+", value)
+            and all(part not in {"", ".", "..", ".git"} for part in value.split("/")),
+            "Use a literal relative backup path without traversal or Git metadata.")
+    return value
+
+
+def backup_selection(install, target):
+    values = read_yaml(install / "backup.yml")
+    required = {"target", "project", "services", "writers", "volumes"}
+    require(required <= values.keys() <= required | {"broker_state", "logs", "include_logs", "source_retention", "storage_retention"},
+            "Declare target, project, services, writers, database volumes and optional broker_state in backup.yml.")
+    require(values["target"] == target, "Backup target must match the selected host alias.")
+    name = re.compile(r"[a-z0-9][a-z0-9_-]*")
+    require(isinstance(values["project"], str) and name.fullmatch(values["project"]),
+            "Select an explicit Compose project name.")
+    services = values["services"]
+    require(isinstance(services, list) and services and all(isinstance(s, str) and name.fullmatch(s) for s in services)
+            and len(services) == len(set(services)), "Declare the unique enabled Compose services.")
+    writers = values["writers"]
+    require(isinstance(writers, list) and writers and all(isinstance(s, str) and s in services for s in writers)
+            and len(writers) == len(set(writers)), "Declare unique database and broker writers from the enabled services.")
+    volumes = values["volumes"]
+    broker = values.get("broker_state", {})
+    for selected in (volumes, broker):
+        require(isinstance(selected, dict) and all(isinstance(v, str) and name.fullmatch(v) for v in selected),
+                "Declare Compose volume names and exact relative state file paths.")
+        for paths in selected.values():
+            require(isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)
+                    and len(paths) == len(set(paths)), "Select unique state files in each volume.")
+            for path in paths:
+                backup_path(path)
+    require(volumes and not volumes.keys() & broker.keys(),
+            "Declare database volumes and separate broker state volumes.")
+    require(all(Path(path).suffix.lower() not in {".crt", ".key", ".pem", ".cer", ".p12", ".pfx", ".conf", ".env"}
+                and not Path(path).name.lower().startswith(".env") for paths in broker.values() for path in paths),
+            "Broker state excludes certificates, keys and installation configuration.")
+    logs = values.get("logs", [])
+    require(isinstance(logs, list) and all(isinstance(p, str) for p in logs)
+            and len(logs) == len(set(logs)), "Declare unique application-relative log directories.")
+    for path in logs:
+        backup_path(path)
+    require(type(values.get("include_logs", False)) is bool, "include_logs must be a YAML boolean.")
+    source_retention = values.get("source_retention", 1)
+    storage_retention = values.get("storage_retention", 30)
+    require(all(type(count) is int and count >= 1 for count in (source_retention, storage_retention)),
+            "source_retention and storage_retention must be positive integer backup counts.")
+    return {**values, "broker_state": broker, "logs": logs, "include_logs": values.get("include_logs", False),
+            "source_retention": source_retention, "storage_retention": storage_retention}
 
 
 def application_selection(install, target):
@@ -1062,6 +1120,30 @@ def provision_snapshot():
     return read_directory(Path(directory)) / "provision"
 
 
+def vault_become_password(loader, installation, target):
+    require(SLUG.fullmatch(target), "Select an exact host alias for Vault become.")
+    path = read_directory(installation / "credentials") / f"{target}.vault.yml"
+    try:
+        with open(path, encoding="ascii", opener=open_config_file) as stream:
+            mode = os.fstat(stream.fileno())
+            require(stat.S_ISREG(mode.st_mode) and not mode.st_mode & 0o077
+                    and mode.st_uid == os.getuid(), "Use a private installation Vault file owned by the operator.")
+            encrypted = stream.read()
+        require(encrypted.startswith("$ANSIBLE_VAULT;"), "The become credential must be an encrypted Ansible Vault file.")
+        with tempfile.TemporaryDirectory(prefix="sp-ops-vault-") as temporary:
+            snapshot = Path(temporary) / "credential.vault.yml"
+            snapshot.write_text(encrypted, encoding="ascii")
+            values = yaml.load(loader.get_text_file_contents(str(snapshot)), Loader=StaticYaml)
+    except (OSError, UnicodeError, AnsibleError, yaml.YAMLError, ValueError, RecursionError):
+        raise InvalidConfiguration("Cannot unlock the selected installation Vault credential.") from None
+    require(isinstance(values, dict) and set(values) == {"ansible_become_password"},
+            "The encrypted file must contain only ansible_become_password.")
+    password = values["ansible_become_password"]
+    require(isinstance(password, str) and password and not any(mark in password for mark in
+            ("\n", "\r", "\0", "{{", "{%", "{#")), "Use a literal, nonempty sudo password.")
+    return password
+
+
 class ActionModule(ActionBase):
     """Guard the transport before any preflight command can run."""
 
@@ -1072,6 +1154,17 @@ class ActionModule(ActionBase):
         result = super().run(tmp, task_vars)
         args = self._task.args
         try:
+            if args.get("vault_credentials", False):
+                result["_ansible_no_log"] = True
+                require(os.environ.get("SP_OPS_VAULT_BECOME") == "1"
+                        and os.environ.get("SP_OPS_CAPABILITIES") in {"backup_create", "backup_store"},
+                        "Vault become requires an explicit unattended backup operation.")
+                provision_snapshot()
+                install, _, _ = external_installation(os.environ.get("SP_OPS_ENV", ""),
+                    os.environ.get("SP_OPS_INSTALLATION", ""), os.environ.get("SP_OPS_LOCAL", ""))
+                result.update(changed=False, password=vault_become_password(
+                    self._loader, install, os.environ.get("SP_OPS_TARGET", "")))
+                return result
             provision = args.get("provision", False)
             dns_qualification = args.get("dns_qualification", False)
             require(type(dns_qualification) is bool,
@@ -1118,7 +1211,10 @@ class ActionModule(ActionBase):
                 application = None
                 certificate_files = None
                 deployment = None
+                backup = None
                 selected = set(item.strip() for item in requested.split(","))
+                require(not os.environ.get("SP_OPS_BACKUP_ID") or selected & BACKUP_CAPABILITIES,
+                        "BACKUP_ID is only used for backup operations.")
                 if selected & APPLICATION_CAPABILITIES:
                     require(list(hosts) == [target], "Application delivery requires one exact host alias.")
                     application = application_selection(install, target)
@@ -1127,6 +1223,17 @@ class ActionModule(ActionBase):
                     if {"application_initialize", "application_deploy"} & selected:
                         deployment = application_deployment(application, install, snapshot,
                             destinations[0]["addresses"], initialize="application_initialize" in selected)
+                if selected & BACKUP_CAPABILITIES:
+                    require(list(hosts) == [target], "Backup and restore require one exact host alias.")
+                    application = application_selection(install, target)
+                    backup = backup_selection(install, target)
+                    backup_id = os.environ.get("SP_OPS_BACKUP_ID", "")
+                    require(not provision or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", backup_id),
+                            "Select BACKUP_ID with up to 64 lowercase letters, digits, hyphens or underscores.")
+                    backup.update(id=backup_id, environment=environment, installation=installation,
+                                  owner=effective[target].user,
+                                  application={k: v for k, v in application.items() if k != "deployment"},
+                                  store=str(install / "backups"))
                 if provision or preflight == "1":
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
@@ -1153,11 +1260,14 @@ class ActionModule(ActionBase):
                     pins = trust["pins"][0]["fingerprints"]
                     if provision:
                         require(len(set(pins)) == 1, "Provisioning requires one independently verified peer key.")
-                    # The CLI owns the prompt. Never source a password from
-                    # the external inventory, an environment variable or a file.
+                    # The CLI owns the prompt; only the separately unlocked
+                    # installation Vault may supply a noninteractive password.
                     become_password = ""
                     if context.CLIARGS.get("become_ask_pass"):
                         become_password = self._play_context.become_pass or ""
+                    elif os.environ.get("SP_OPS_VAULT_BECOME") == "1":
+                        become_password = task_vars.get("sp_ops_vault", {}).get("password", "")
+                        require(become_password, "Vault become requires the unlocked installation credential.")
                     report = run_preflight(self._shared_loader_obj.connection_loader, snapshot, target,
                                            effective[target], destinations[0], pins, become_password=become_password)
                     if provision and not report["prerequisite_errors"]:
@@ -1240,6 +1350,13 @@ class ActionModule(ActionBase):
                             for item in certificate_files for parent in Path(item["path"]).parents
                             if str(parent) != "."}, key=lambda path: (path.count("/"), path))
                         result["certificate_trust"] = certificate_files[0]["path"]
+                elif capability in BACKUP_CAPABILITIES:
+                    result["selection"].update(backup=backup, application_owner=effective[target].user,
+                        intended_change={
+                            "backup_create": "Stop the approved application writers, capture consistent state, and resume them.",
+                            "backup_store": "Verify and transfer the selected backup to private controller storage.",
+                            "backup_restore": "Replace selected database and broker state in the deployed, stopped application without starting services.",
+                        }[capability])
                 elif capability == "security_updates":
                     result["selection"]["intended_change"] = (
                         "Configure daily unattended security updates without automatic reboot."

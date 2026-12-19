@@ -1,0 +1,41 @@
+---
+- name: Verify the selected application checkout
+  ansible.builtin.include_role:
+    name: sp_ops_app_checkout
+    tasks_from: verify.yml
+  when: sp_ops_selected_capability != 'backup_store'
+
+- name: Verify the existing Docker forwarding protections
+  ansible.builtin.include_role:
+    name: sp_ops_firewall
+    tasks_from: verify.yml
+  vars:
+    sp_ops_firewall_require_docker_jump: true
+  when: sp_ops_selected_capability != 'backup_store'
+
+- name: Record the start time of the selected operation
+  ansible.builtin.set_fact:
+    sp_ops_backup_started: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+  changed_when: false
+
+- name: Run the selected backup operation
+  ansible.builtin.include_tasks: "{{ sp_ops_selected_capability }}.yml"
+  vars:
+    sp_ops_backup_program: >-
+      {{ lookup('ansible.builtin.file', role_path ~ '/files/backup_state.py') }}
+    sp_ops_backup_remote_directory: >-
+      /var/lib/sp-ops/backups/{{ sp_ops_backup.environment }}/{{
+      sp_ops_backup.installation }}/{{ sp_ops_backup.id }}
+    sp_ops_backup_scratch: >-
+      {{ lookup('ansible.builtin.env', 'SP_OPS_RUN_DIR') }}
+    sp_ops_backup_plan: >-
+      {{ sp_ops_backup | combine({'report': not ansible_check_mode,
+         'report_started_at': sp_ops_backup_started}) }}
+
+- name: Verify forwarding protections after backup or restore
+  ansible.builtin.include_role:
+    name: sp_ops_firewall
+    tasks_from: verify.yml
+  vars:
+    sp_ops_firewall_require_docker_jump: true
+  when: sp_ops_selected_capability != 'backup_store' and not ansible_check_mode
