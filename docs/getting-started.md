@@ -21,7 +21,6 @@ Select an environment, installation and one exact inventory host or group.
 [Configuration](configuration.md)
 
 ```sh
-export SP_OPS_LOCAL=/path/to/external-config
 make validate ENV=lab INSTALLATION=example-a TARGET=node-01
 ```
 
@@ -32,9 +31,13 @@ unset for normal validation. A comma-separated capability selection is
 checked independently and fails for unknown, disabled or unavailable
 capabilities. No Phase 1B command executes them.
 
+The default external root is `~/github/sp-ops-local`. Set `SP_OPS_LOCAL`
+in the environment or local `.env` to select another external root.
 The native launcher runs the same controller-only Ansible play as Make.
 It sets up a temporary Ansible home and runs `ansible-playbook -i localhost,`
-with the checked-in validation configuration. Use the launcher so ambient
+with the checked-in validation configuration. It prints the actual Ansible
+executable and arguments before starting, without printing its environment.
+Use the launcher so ambient
 Ansible configuration and plugin settings cannot change the run.
 
 ```sh

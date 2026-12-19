@@ -39,6 +39,8 @@
         sp_ops_firewall_allow_ssh_from_anywhere: >-
           {{ sp_ops_plan.selection.firewall_allow_ssh_from_anywhere
              | default(false) }}
+        sp_ops_firewall_application_rules: >-
+          {{ sp_ops_plan.selection.firewall_application_rules }}
         sp_ops_docker_log_max_size_mb: >-
           {{ sp_ops_plan.selection.docker_log_max_size_mb | default(20) }}
         sp_ops_docker_log_max_files: >-

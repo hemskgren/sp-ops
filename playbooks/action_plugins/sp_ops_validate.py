@@ -51,6 +51,7 @@ IDENTITY_KEYS = {
     "sp_ops_dns_stale_retention_seconds", "sp_ops_journal_max_use_mb",
     "sp_ops_docker_log_max_size_mb", "sp_ops_docker_log_max_files",
     "sp_ops_firewall_allow_ssh_from_anywhere",
+    "sp_ops_firewall_application_ports", "sp_ops_firewall_application_sources",
 }
 CONNECTION_KEYS = {"ansible_host", "ansible_connection", "ansible_port", "ansible_user"}
 ENV_KEYS = {"SP_OPS_LOCAL", "SP_OPS_DEFAULT_ENV", "SP_OPS_DEFAULT_INSTALLATION"}
@@ -151,8 +152,7 @@ def external_installation(environment, installation, root_setting, checkout=CHEC
     installation = installation or settings.get("SP_OPS_DEFAULT_INSTALLATION", "")
     require(SLUG.fullmatch(environment), "Select an environment using lowercase letters, digits, hyphens or underscores.")
     require(SLUG.fullmatch(installation), "Select an installation using lowercase letters, digits, hyphens or underscores.")
-    config_home = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    root_value = root_setting or settings.get("SP_OPS_LOCAL") or str(Path(config_home) / "sp-ops")
+    root_value = root_setting or settings.get("SP_OPS_LOCAL") or str(Path.home() / "github" / "sp-ops-local")
     try:
         path = Path(root_value).expanduser()
     except RuntimeError as exc:
@@ -247,6 +247,14 @@ def inspect_group(name, group, hosts, groups):
         inspect_group(child, definition, hosts, groups)
 
 
+def firewall_application_rules(values):
+    return [f"-A DOCKER-USER -s {source} -o {bridge} -p tcp -m conntrack "
+            f"--ctstate DNAT --ctorigdstport {port} --ctdir ORIGINAL -j RETURN"
+            for source in values.get("sp_ops_firewall_application_sources", [])
+            for port in values.get("sp_ops_firewall_application_ports", [])
+            for bridge in ("docker0", "br-+")]
+
+
 def validate_policy(values, environment, installation, requested):
     version = values.get("sp_ops_schema_version")
     require(type(version) is int and version == SCHEMA_VERSION,
@@ -281,6 +289,20 @@ def validate_policy(values, environment, installation, requested):
         require(values.get("sp_ops_firewall_allow_ssh_from_anywhere") is True,
                 "Explicitly approve all-source SSH ingress with sp_ops_firewall_allow_ssh_from_anywhere: true; "
                 "otherwise do not select firewall or Docker.")
+    ports = values.get("sp_ops_firewall_application_ports", [])
+    sources = values.get("sp_ops_firewall_application_sources", [])
+    require(isinstance(ports, list) and all(type(port) is int and 1 <= port <= 65535 for port in ports)
+            and len(ports) == len(set(ports)), "Application ingress ports must be unique TCP port integers.")
+    require(isinstance(sources, list) and all(isinstance(source, str) for source in sources)
+            and len(sources) == len(set(sources)) and bool(ports) == bool(sources),
+            "Application ingress requires both ports and unique source IPv4 CIDRs, or neither.")
+    for source in sources:
+        try:
+            network = ipaddress.IPv4Network(source)
+        except ValueError:
+            raise InvalidConfiguration("Application ingress requires canonical source IPv4 CIDRs.") from None
+        require(source == str(network) and network.prefixlen > 0,
+                "Application ingress requires canonical, restricted source IPv4 CIDRs.")
     if "docker" in selected:
         for key, default in (("sp_ops_docker_log_max_size_mb", 20),
                              ("sp_ops_docker_log_max_files", 5)):
@@ -418,7 +440,7 @@ def application_deployment(application, install, snapshot, addresses, initialize
     result_files = []
     for index, file in enumerate(files):
         require(isinstance(file, dict) and {"path", "settings"} <= file.keys()
-                and file.keys() <= {"path", "settings", "initialize", "source"}
+                and file.keys() <= {"path", "settings", "initialize", "source", "replace_settings"}
                 and not {"initialize", "source"} <= file.keys(),
                 "Each configuration file needs a path and settings, with at most one initializer or private source.")
         path = file["path"]
@@ -442,7 +464,13 @@ def application_deployment(application, install, snapshot, addresses, initialize
         else:
             require(not (file.keys() & {"initialize", "source"}),
                     "Only the primary configuration may initialize credentials or use a private source.")
-        entry = {"path": path, "settings": [{"key": key, "value": value} for key, value in settings.items()]}
+        replacements = file.get("replace_settings", [])
+        require(isinstance(replacements, list) and all(isinstance(key, str) and key in settings
+                and key != deployment["hub_id_key"] for key in replacements)
+                and len(replacements) == len(set(replacements)),
+                "replace_settings must name unique approved non-secret settings and cannot change the Hub ID.")
+        entry = {"path": path, "settings": [{"key": key, "value": value} for key, value in settings.items()],
+                 "replace_settings": replacements}
         if "initialize" in file:
             entry["initialize"] = application_command(file["initialize"], application["instance"])
         if "source" in file:
@@ -461,7 +489,8 @@ def application_deployment(application, install, snapshot, addresses, initialize
                     raise InvalidConfiguration("Cannot read the private initial configuration safely.") from exc
                 for key, value in settings.items():
                     matches = re.findall(rf"(?m)^\s*(?:export[ \t]+)?{key}[ \t]*=(.*)$", contents)
-                    require(matches == [value], "The private initial configuration does not match an approved setting.")
+                    require(matches == [value] or (key in replacements and len(matches) <= 1),
+                            "The private initial configuration does not match an approved setting.")
                 target = snapshot / entry["source"]
                 target.write_text(contents, encoding="utf-8")
                 target.chmod(0o600)
@@ -976,7 +1005,8 @@ def guarded_ssh_command(loader, snapshot, host, route, destination, command, *, 
         if "Host key verification failed" in trace or "HOST IDENTIFICATION HAS CHANGED" in trace:
             message = "SSH host key verification failed. Confirm the presented identity independently before changing any pin."
         elif "Permission denied" in trace or "Too many authentication failures" in trace:
-            message = "SSH administrator authentication failed. Confirm the selected user and existing Ed25519 key or agent."
+            message = ("SSH administrator authentication failed. Confirm the selected user and run ssh-add -l "
+                       "in the same terminal; load the approved Ed25519 key into that SSH agent if needed.")
         elif "no matching" in trace:
             message = "SSH could not negotiate baseline v1. Check the prepared server's native SSH policy and version."
         else:
@@ -1159,6 +1189,7 @@ class ActionModule(ActionBase):
                     capabilities=[capability], mode="check" if self._task.check_mode else "apply",
                     management_ssh_port=destinations[0]["port"],
                     firewall_allow_ssh_from_anywhere=hosts[target].get("sp_ops_firewall_allow_ssh_from_anywhere", False),
+                    firewall_application_rules=firewall_application_rules(hosts[target]),
                 )
                 if capability == "base":
                     result["selection"]["intended_change"] = (

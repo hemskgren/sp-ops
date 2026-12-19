@@ -21,8 +21,8 @@ check requires actual resolution or a literal test address.
 
 Set `SP_OPS_LOCAL` to an absolute, external configuration root or put it in
 a Git-ignored `.env` in the checkout. The environment value wins. If neither
-is set, SP-OPS uses `$XDG_CONFIG_HOME/sp-ops`, with `$HOME/.config/sp-ops` as
-the default. See the [example settings file](../.env.example).
+is set, SP-OPS uses `~/github/sp-ops-local`. See the
+[example settings file](../.env.example).
 
 A `.env` can also set `SP_OPS_DEFAULT_ENV` and `SP_OPS_DEFAULT_INSTALLATION`
 for validation. Command selections take precedence. Values are literal, can be

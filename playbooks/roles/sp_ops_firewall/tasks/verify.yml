@@ -46,11 +46,30 @@
   changed_when: false
   loop: "{{ sp_ops_firewall_families }}"
   register: sp_ops_firewall_chain_effective
+  loop_control:
+    index_var: firewall_family_index
+  vars:
+    previous_chain: >-
+      {{ ['-N DOCKER-USER'] +
+         (sp_ops_firewall_before.results[firewall_family_index].content
+         | b64decode | regex_findall('(?m)^-A DOCKER-USER .*$')) }}
+    expected_chain: >-
+      {{ previous_chain if sp_ops_firewall_verify_previous | default(false)
+         else sp_ops_firewall_desired_chain }}
+    application_rule_pattern: >-
+      ^-A DOCKER-USER -s [0-9.]+/[0-9]+ -o (docker0|br-\+) -p tcp
+      -m conntrack --ctstate DNAT --ctorigdstport [0-9]+
+      --ctdir ORIGINAL -j RETURN$
   failed_when: >-
     sp_ops_firewall_chain_effective.rc != 0
+    or expected_chain[:4] != sp_ops_firewall_chain[:4]
+    or expected_chain[-1:] != sp_ops_firewall_chain[-1:]
+    or (item.binary == '/usr/sbin/ip6tables'
+        and expected_chain != sp_ops_firewall_chain)
+    or (expected_chain[4:-1] | reject('match', application_rule_pattern)
+        | list | length > 0)
     or sp_ops_firewall_chain_effective.stdout_lines not in
-       [sp_ops_firewall_chain,
-        sp_ops_firewall_chain + ['-A DOCKER-USER -j RETURN']]
+       [expected_chain, expected_chain + ['-A DOCKER-USER -j RETURN']]
 
 - name: Verify Docker evaluates the guard before forwarding
   ansible.builtin.command:

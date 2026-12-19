@@ -67,6 +67,24 @@ def test_ufw_status_checks_routed_policy(ansible_plugins, routed, rejected):
     assert templar.evaluate_conditional(trust_as_template(tasks[0]["failed_when"])) is rejected
 
 
+@pytest.mark.parametrize("family", ["iptables", "ip6tables"])
+def test_application_ingress_chain_remains_default_deny(ansible_plugins, family):
+    directory = ROOT / "playbooks/roles/sp_ops_firewall"
+    policy = yaml.safe_load((directory / "vars/main.yml").read_text())
+    task = next(t for t in yaml.safe_load((directory / "tasks/verify.yml").read_text())
+                if t["name"] == "Verify exact Docker user-chain policy in both IP families")
+    rule = ("-A DOCKER-USER -s 192.0.2.0/24 -o br-+ -p tcp -m conntrack "
+            "--ctstate DNAT --ctorigdstport 443 --ctdir ORIGINAL -j RETURN")
+    expected = policy["sp_ops_firewall_chain"][:-1] + ([rule] if family == "iptables" else []) + policy["sp_ops_firewall_chain"][-1:]
+    variables = {**policy, **task["vars"], "item": {"binary": f"/usr/sbin/{family}"},
+                 "sp_ops_firewall_application_rules": [rule]}
+    variables = {k: trust_as_template(v) if isinstance(v, str) else v for k, v in variables.items()}
+    for chain, rejected in [(expected, False), (expected[:-1], True),
+                            (expected[:-1] + ["-A DOCKER-USER -j ACCEPT", expected[-1]], True)]:
+        templar = Templar(variables={**variables, "sp_ops_firewall_chain_effective": {"rc": 0, "stdout_lines": chain}})
+        assert templar.evaluate_conditional(trust_as_template(task["failed_when"])) is rejected
+
+
 @pytest.mark.parametrize("prefix", ["ufw", "ufw6"])
 def test_ufw_retry_accepts_only_owned_rollback_state(ansible_plugins, prefix):
     import base64

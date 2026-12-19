@@ -104,6 +104,7 @@ def test_validate_deployment_and_private_source(tmp_path, application, kind):
 
 
 @pytest.mark.parametrize("case", ["shell", "wrong-instance", "template", "secret", "identity", "destination",
+                                  "replace-identity", "replace-unknown",
                                   "traversal", "destructive", "different-preview"])
 def test_reject_unsafe_deployment_data(tmp_path, application, case):
     deployment_settings(application)
@@ -118,6 +119,10 @@ def test_reject_unsafe_deployment_data(tmp_path, application, case):
         deployment["configuration"][0]["settings"]["ADMIN_TOKEN"] = "fixture-credential"
     elif case == "identity":
         deployment["configuration"][0]["settings"]["HUB_ID"] = "different-hub"
+    elif case == "replace-identity":
+        deployment["configuration"][0]["replace_settings"] = ["HUB_ID"]
+    elif case == "replace-unknown":
+        deployment["configuration"][0]["replace_settings"] = ["ADMIN_TOKEN"]
     elif case == "destination":
         deployment["health"] = ["https://192.0.2.22:8443/health"]
     elif case == "destructive":
@@ -188,9 +193,27 @@ def test_native_initialization_preserves_credentials_and_settings(tmp_path, appl
     repeat = execute()
     assert repeat.returncode == 0 and "changed=0" in repeat.stdout, repeat.stdout + repeat.stderr
     assert initialized.read_bytes() == original
+    primary = application["deployment"]["configuration"][0]
+    public = {"PUBLIC_API_HOST": "api.example.test", "PUBLIC_API_URL": "https://api.example.test:8443",
+              "PUBLIC_MQTT_HOST": "mqtt.example.test"}
+    primary["settings"].update(public)
+    primary["replace_settings"] = list(public)
+    with initialized.open("a") as stream:
+        for key in public:
+            stream.write(f"{key}=\n")
+    before_update = initialized.read_bytes()
+    deployment = validation.application_deployment(application, tmp_path, run / "provision", ["192.0.2.21"], initialize=True)
+    preview = execute(check=True)
+    assert preview.returncode == 0 and initialized.read_bytes() == before_update
+    applied_update = execute()
+    assert applied_update.returncode == 0, applied_update.stdout + applied_update.stderr
+    expected = original + b"".join(f"{key}={value}\n".encode() for key, value in public.items())
+    assert initialized.read_bytes() == expected
+    assert execute().returncode == 0
+    assert initialized.read_bytes() == expected
     deployment["configuration"][0]["settings"][0]["value"] = "conflicting-hub"
     rejected = execute()
-    assert rejected.returncode != 0 and initialized.read_bytes() == original
+    assert rejected.returncode != 0 and initialized.read_bytes() == expected
     assert "fixture-credential" not in applied.stdout + repeat.stdout + rejected.stdout
 
 

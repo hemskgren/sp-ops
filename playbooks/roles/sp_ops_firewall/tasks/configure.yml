@@ -46,8 +46,20 @@
   loop_control:
     label: "{{ item.item.rules }}"
 
+- name: Inspect whether Docker is running
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, docker.service]
+  check_mode: false
+  changed_when: false
+  failed_when: sp_ops_firewall_docker_status.rc not in [0, 3, 4]
+  register: sp_ops_firewall_docker_status
+
 - name: Verify the prior managed firewall before modifying it
   ansible.builtin.include_tasks: verify.yml
+  vars:
+    sp_ops_firewall_verify_previous: true
+    sp_ops_firewall_require_docker_jump: >-
+      {{ sp_ops_firewall_docker_status.rc == 0 }}
   when: "'Status: active' in sp_ops_firewall_status.stdout"
 
 - name: Read existing kernel rules before first activation
@@ -106,7 +118,7 @@
     marker: '# {mark} SP-OPS Docker ingress'
     block: |
       :DOCKER-USER - [0:0]
-      {% for rule in sp_ops_firewall_chain[1:] %}
+      {% for rule in sp_ops_firewall_desired_chain[1:] %}
       {{ rule }}
       {% endfor %}
   loop: "{{ sp_ops_firewall_families }}"
@@ -172,14 +184,54 @@
         state: stopped
 
 - name: Reload UFW only if managed forwarding rules changed
-  ansible.builtin.command:
-    argv: [/usr/sbin/ufw, reload]
-  changed_when: true
   when:
     - not ansible_check_mode
     - "'Status: active' in sp_ops_firewall_status.stdout"
     - sp_ops_firewall_rules.changed
+  block:
+    - name: Reload the staged UFW rules
+      ansible.builtin.command:
+        argv: [/usr/sbin/ufw, reload]
+      changed_when: true
+
+    - name: Verify the changed firewall and Docker forwarding protection
+      ansible.builtin.include_tasks: verify.yml
+      vars:
+        sp_ops_firewall_require_docker_jump: >-
+          {{ sp_ops_firewall_docker_status.rc == 0 }}
+  rescue:
+    - name: Restore the previously verified forwarding rules
+      ansible.builtin.copy:
+        content: "{{ item.content | b64decode }}"
+        dest: "{{ item.item.rules }}"
+        owner: root
+        group: root
+        mode: '0640'
+      loop: "{{ sp_ops_firewall_before.results }}"
+      loop_control:
+        label: "{{ item.item.rules }}"
+
+    - name: Reload the previous UFW policy
+      ansible.builtin.command:
+        argv: [/usr/sbin/ufw, reload]
+      changed_when: true
+
+    - name: Verify restored protection
+      ansible.builtin.include_tasks: verify.yml
+      vars:
+        sp_ops_firewall_verify_previous: true
+        sp_ops_firewall_require_docker_jump: >-
+          {{ sp_ops_firewall_docker_status.rc == 0 }}
+
+    - name: Stop after restoring the previous firewall
+      ansible.builtin.fail:
+        msg: >-
+          Firewall activation failed. The previous forwarding rules were
+          restored and verified.
 
 - name: Independently verify the applied firewall policy
   ansible.builtin.include_tasks: verify.yml
+  vars:
+    sp_ops_firewall_require_docker_jump: >-
+      {{ sp_ops_firewall_docker_status.rc == 0 }}
   when: not ansible_check_mode

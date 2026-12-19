@@ -109,7 +109,26 @@ checked across all declared files before writing. The initializer or source
 transfer runs only if the primary configuration is absent. Missing approved
 non-secret settings may be appended, including when completing an interrupted
 initialization; conflicting or duplicate settings stop with no replacement.
-A complete repeated initialization reports zero changes. Mode/ownership and
+A complete repeated initialization reports zero changes. To explicitly change
+existing non-secret configuration, list the desired literal values in
+`settings` and name just those keys in `replace_settings` on the same file.
+For example:
+
+```yaml
+settings:
+  HUB_ID: example-hub
+  PUBLIC_API_HOST: api.example.test
+  PUBLIC_API_URL: https://api.example.test:8443
+  PUBLIC_MQTT_HOST: mqtt.example.test
+replace_settings: [PUBLIC_API_HOST, PUBLIC_API_URL, PUBLIC_MQTT_HOST]
+```
+
+Use the application's documented key names and explicit approved endpoint
+values. Other settings, Hub ID and credentials are preserved. Duplicate
+assignments are rejected. Preview and explicitly apply `application_initialize`,
+then run the approved deployment operation if the application requires it
+to consume the updated configuration.
+Mode/ownership and
 Git exclusion are checked. Configuration is never sourced as shell code.
 
 `application_deploy` requires the existing Docker and firewall capabilities
