@@ -14,11 +14,18 @@ Add the optional capability flags to the selected external installation's
 
 ```yaml
 sp_ops_capabilities:
+  git: true
   application_checkout: true
   application_initialize: true
   application_certificates: true
   application_deploy: true
 ```
+
+If Git is absent, apply the independently selected `git` capability first.
+It previews the Ubuntu package transaction, accepts the qualified Git package
+and required `git-man` and `liberror-perl` dependencies, and rejects unrelated
+installs, upgrades and removals. Repeat apply verifies the installed package
+and executable without forcing upgrades.
 
 In that external installation directory, create `application.yml` as literal
 data. This initial layout selects one application per installation. The kind,
@@ -175,6 +182,7 @@ apply. Add `ASK_BECOME_PASS=1` in a terminal when interactive sudo is needed.
 
 ```sh
 make validate ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=application_checkout,application_initialize,application_certificates,application_deploy
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=git CHECK=1
 make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=application_checkout CHECK=1
 make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=application_initialize CHECK=1
 make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=application_certificates CHECK=1

@@ -75,6 +75,11 @@
         name: sp_ops_base
       when: sp_ops_selected_capability == 'base'
 
+    - name: Install the selected Ubuntu Git prerequisite
+      ansible.builtin.include_role:
+        name: sp_ops_git
+      when: sp_ops_selected_capability == 'git'
+
     - name: Run the selected time synchronization role
       ansible.builtin.include_role:
         name: sp_ops_time_sync

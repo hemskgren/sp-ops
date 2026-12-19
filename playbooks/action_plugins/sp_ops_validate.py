@@ -30,6 +30,7 @@ SCHEMA_VERSION = 1
 # Recognize planned capabilities and expose only those implemented.
 CAPABILITIES = {
     "base": True,
+    "git": True,
     "admin_access": False,
     "ssh_hardening": False,
     "firewall": True,
@@ -1162,6 +1163,10 @@ class ActionModule(ActionBase):
                 if capability == "base":
                     result["selection"]["intended_change"] = (
                         "Install the acl package if it is missing, using existing APT metadata."
+                    )
+                elif capability == "git":
+                    result["selection"]["intended_change"] = (
+                        "Install Ubuntu Git and required approved dependencies if missing."
                     )
                 elif capability == "time_sync":
                     intent = {

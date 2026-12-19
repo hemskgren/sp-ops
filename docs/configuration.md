@@ -47,7 +47,7 @@ Declare `sp_ops_schema_version: 1`, `sp_ops_environment` and
 `sp_ops_installation` in `inventory/group_vars/all.yml` or `all.yaml`.
 The two names must match the selected directory. An optional
 `sp_ops_capabilities` map belongs in that same file. Use boolean values.
-The recognized keys are `base`, `admin_access`, `ssh_hardening`, `firewall`,
+The recognized keys are `base`, `git`, `admin_access`, `ssh_hardening`, `firewall`,
 `security_updates`, `time_sync`, `logging`, `dns_caching`, `docker`,
 `application_checkout`, `application_initialize`, `application_certificates`
 and `application_deploy`. Omitted capabilities
