@@ -1,0 +1,94 @@
+---
+- name: Verify and transfer the selected backup
+  block:
+    - name: Verify the selected remote archive and checksums
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ sp_ops_backup_program }}"
+          - remote-store
+        stdin: "{{ sp_ops_backup_plan | to_json }}"
+        expand_argument_vars: false
+      check_mode: false
+      changed_when: false
+      register: sp_ops_backup_remote
+      failed_when: false
+      no_log: true
+
+    - name: Require a complete verified remote backup
+      ansible.builtin.assert:
+        that: sp_ops_backup_remote.rc == 0
+        fail_msg: "{{ sp_ops_backup_remote.stderr }}"
+
+    - name: Fetch the approved archives and checksum manifest privately
+      ansible.builtin.fetch:
+        src: "{{ sp_ops_backup_remote_directory }}/{{ item }}"
+        dest: "{{ sp_ops_backup_scratch }}/{{ item }}"
+        flat: true
+        validate_checksum: true
+      loop: >-
+        {{ ['SHA256SUMS'] + (sp_ops_backup_remote.stdout | from_json | list) }}
+      become: false
+      vars:
+        ansible_become: false
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: Publish the verified backup to the private controller store
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - "{{ sp_ops_backup_program }}"
+          - publish
+          - "{{ sp_ops_backup_scratch }}"
+        stdin: >-
+          {{ sp_ops_backup_plan | combine({'expected_checksums':
+             sp_ops_backup_remote.stdout | from_json}) | to_json }}
+        expand_argument_vars: false
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_become: false
+      register: sp_ops_backup_stored
+      failed_when: false
+      changed_when: >-
+        sp_ops_backup_stored.rc == 0 and 'Identical backup already stored.'
+        not in sp_ops_backup_stored.stdout
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: Report the storage result
+      ansible.builtin.assert:
+        that: sp_ops_backup_stored.rc == 0
+        fail_msg: "{{ sp_ops_backup_stored.stderr }}"
+        success_msg: >-
+          {{ sp_ops_backup_stored.stdout | from_json
+             if sp_ops_backup_stored.rc == 0 else '' }}
+      when: not ansible_check_mode
+  rescue:
+    - name: Record a transfer failure at the backup store
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - "{{ sp_ops_backup_program }}"
+          - report-store-failure
+        stdin: >-
+          {{ sp_ops_backup_plan | combine({'outcome': {'status': 'failure',
+             'failure': 'Source verification or transfer failed.'}})
+             | to_json }}
+        expand_argument_vars: false
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_become: false
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - sp_ops_backup_stored is not defined
+
+    - name: Stop after backup storage failure
+      ansible.builtin.fail:
+        msg: Backup storage did not complete. Review the guarded run privately.

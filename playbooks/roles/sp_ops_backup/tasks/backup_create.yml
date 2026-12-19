@@ -1,0 +1,23 @@
+---
+- name: Verify or create the approved consistent backup
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - "{{ sp_ops_backup_program }}"
+      - "{{ 'check-create' if ansible_check_mode else 'create' }}"
+    stdin: "{{ sp_ops_backup_plan | to_json }}"
+    expand_argument_vars: false
+  check_mode: false
+  changed_when: not ansible_check_mode
+  register: sp_ops_backup_created
+  failed_when: false
+  no_log: true
+
+- name: Report the backup creation result
+  ansible.builtin.assert:
+    that: sp_ops_backup_created.rc == 0
+    fail_msg: "{{ sp_ops_backup_created.stderr }}"
+    success_msg: >-
+      {{ sp_ops_backup_created.stdout | from_json
+         if sp_ops_backup_created.rc == 0 else '' }}

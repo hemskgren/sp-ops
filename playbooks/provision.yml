@@ -57,6 +57,7 @@
           {{ sp_ops_plan.certificate_trust | default('') }}
         sp_ops_application_deployment: >-
           {{ sp_ops_plan.deployment | default({}) }}
+        sp_ops_backup: "{{ sp_ops_plan.selection.backup | default({}) }}"
       changed_when: false
 
 - name: Provision the selected capability
@@ -132,3 +133,10 @@
       ansible.builtin.include_role:
         name: sp_ops_app_deploy
       when: sp_ops_selected_capability == 'application_deploy'
+
+    - name: Run the selected application backup operation
+      ansible.builtin.include_role:
+        name: sp_ops_backup
+      when: >-
+        sp_ops_selected_capability in
+        ['backup_create', 'backup_store', 'backup_restore']

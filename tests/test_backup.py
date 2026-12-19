@@ -1,0 +1,293 @@
+"""Exercise the real archive, integrity and restore code with disposable state."""
+
+import importlib.util
+import io
+import json
+import os
+import pwd
+import sqlite3
+import subprocess
+import tarfile
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from playbooks.action_plugins import sp_ops_validate as validation
+from test_validation import native, playbook_env, synthetic_installation, write
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location('backup_state', ROOT / 'playbooks/roles/sp_ops_backup/files/backup_state.py')
+backup = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(backup)
+
+
+@pytest.fixture
+def scope(tmp_path, monkeypatch):
+    monkeypatch.setattr(backup, 'REMOTE_ROOT', tmp_path / 'remote')
+    uid = os.getuid()
+    checkout = tmp_path / 'application'
+    checkout.mkdir(mode=0o700)
+    settings = checkout / '.env'
+    settings.write_text('HUB_ID=example-hub\nTOKEN=fixture-credential\n')
+    settings.chmod(0o600)
+    plan = {'id': '20260101t020000z', 'environment': 'lab', 'installation': 'example-a',
+            'owner': pwd.getpwuid(uid).pw_name, 'project': 'example-project',
+            'services': ['api', 'observations', 'monitor'], 'files': ['.env'], 'logs': [], 'include_logs': False,
+            'volumes': {'primary': ['main.db'], 'reports': ['reports.db', 'legacy.db'],
+                        'monitor': ['monitor.db'], 'broker': [], 'artifacts': []},
+            'application': {'kind': 'local', 'hub_id': 'example-hub', 'instance': 'unit-a',
+                            'repository': 'https://example.test/owner/application.git', 'checkout': str(checkout),
+                            'version': {'commit': '1' * 40}}, 'store': str(tmp_path / 'store')}
+    volumes = {}
+    for name, databases in plan['volumes'].items():
+        path = tmp_path / name
+        path.mkdir(mode=0o700)
+        volumes[name] = {'path': path, 'labels': {'com.docker.compose.project': plan['project'],
+                                                 'com.docker.compose.volume': name}}
+        for database in databases:
+            with sqlite3.connect(path / database) as db:
+                db.execute('create table records (value text)')
+                db.execute('insert into records values (?)', ('fixture',))
+        if not databases:
+            (path / 'state.bin').write_bytes(b'fixture persistent state')
+    containers = [{'id': f'container-{name}', 'service': name, 'image': 'sha256:fixture', 'running': True, 'exit': 0}
+                  for name in plan['services']]
+    return plan, volumes, {'.env': settings}, containers
+
+
+def make_archive(tmp_path, scope):
+    plan, volumes, files, containers = scope
+    directory = tmp_path / 'backup'
+    directory.mkdir(mode=0o700)
+    backup.write_state(directory / 'state.tar.gz', plan, volumes, files, containers)
+    backup.write_checksums(directory, False, plan)
+    for path in directory.iterdir():
+        path.chmod(0o600)
+    return directory
+
+
+def test_backup_manifest_integrity_and_storage(tmp_path, scope):
+    plan, _, _, _ = scope
+    directory = make_archive(tmp_path, scope)
+    checksums = backup.verify_artifacts(directory, plan)
+    assert set(checksums) == {'state.tar.gz', 'manifest.json'}
+    manifest = json.loads((directory / 'manifest.json').read_text())
+    assert manifest['schema_version'] == 1 and manifest['volumes'] == plan['volumes']
+    assert manifest['archives']['state.tar.gz']['sha256'] == checksums['state.tar.gz']
+    assert 'fixture-credential' not in json.dumps(manifest)
+    plan['expected_checksums'] = checksums
+    assert 'stored and SHA-256 verified' in backup.publish(plan, directory)
+    assert 'already stored' in backup.publish(plan, directory)
+    stored = Path(plan['store']) / plan['id']
+    assert stored.stat().st_mode & 0o777 == 0o700
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in stored.iterdir())
+    with (directory / 'state.tar.gz').open('ab') as stream:
+        stream.write(b'corrupt')
+    with pytest.raises(ValueError, match='checksum'):
+        backup.verify_artifacts(directory, plan)
+
+
+def test_restore_and_reject_existing_state(tmp_path, scope, monkeypatch):
+    plan, volumes, files, _ = scope
+    archive = make_archive(tmp_path, scope)
+    original_settings = files['.env'].read_bytes()
+    files['.env'].unlink()
+    destination = {}
+    for name, source in volumes.items():
+        location = tmp_path / f'restored-{name}'
+        location.mkdir(mode=0o700)
+        destination[name] = {**source, 'path': location}
+    monkeypatch.setattr(backup, 'project_containers', lambda plan: [])
+    monkeypatch.setattr(backup, 'project_volumes', lambda plan, allow_missing=False: destination)
+    monkeypatch.setattr(backup, 'verify_consumers', lambda *args: None)
+    monkeypatch.setattr(backup, 'docker', lambda *args: '')
+    assert 'no destination changes' in backup.restore(plan, archive, check=True)
+    assert not files['.env'].exists() and all(not list(v['path'].iterdir()) for v in destination.values())
+    assert 'Services remain stopped' in backup.restore(plan, archive)
+    assert files['.env'].read_bytes() == original_settings
+    assert files['.env'].stat().st_mode & 0o777 == 0o600
+    for name, source in volumes.items():
+        for file in source['path'].iterdir():
+            assert (destination[name]['path'] / file.name).read_bytes() == file.read_bytes()
+    with pytest.raises(ValueError, match='empty destination'):
+        backup.restore(plan, archive)
+
+
+@pytest.mark.parametrize('name', ['../escape', '/absolute', 'volumes/primary/../../escape'])
+def test_reject_unsafe_archive_members(tmp_path, scope, name):
+    plan, _, _, _ = scope
+    archive = tmp_path / 'unsafe.tar.gz'
+    with tarfile.open(archive, 'w:gz') as bundle:
+        entry = tarfile.TarInfo(name)
+        entry.size = 1
+        bundle.addfile(entry, io.BytesIO(b'x'))
+    with pytest.raises(ValueError, match='unsafe path'):
+        backup.inspect_state(archive, plan, tmp_path)
+    assert not (tmp_path / 'escape').exists()
+
+
+def test_reject_undeclared_database_and_identity(tmp_path, scope):
+    plan, volumes, _, _ = scope
+    with sqlite3.connect(volumes['primary']['path'] / 'extra.db') as db:
+        db.execute('create table records (value text)')
+    directory = make_archive(tmp_path, scope)
+    stage = tmp_path / 'stage'
+    stage.mkdir()
+    backup.inspect_state(directory / 'state.tar.gz', plan, stage)
+    with pytest.raises(ValueError, match='database inventory'):
+        backup.check_databases(stage, plan)
+    with pytest.raises(ValueError, match='identity'):
+        backup.inspect_state(directory / 'state.tar.gz', {**plan, 'installation': 'other'})
+
+
+def test_failed_capture_resumes_writers(tmp_path, scope, monkeypatch):
+    plan, volumes, files, containers = scope
+    parent = backup.remote_parent(plan)
+    parent.mkdir(parents=True)
+    monkeypatch.setattr(backup, 'check_create', lambda plan: (containers, volumes, files))
+    monkeypatch.setattr(backup, 'project_volumes', lambda plan: volumes)
+    monkeypatch.setattr(backup, 'verify_consumers', lambda *args: None)
+    operations = []
+    running = True
+
+    def docker(operation, *args):
+        nonlocal running
+        operations.append(operation)
+        running = operation == 'start'
+
+    monkeypatch.setattr(backup, 'docker', docker)
+    monkeypatch.setattr(backup, 'project_containers', lambda plan: [{**c, 'running': running} for c in containers])
+    monkeypatch.setattr(backup, 'write_state', lambda *args: (_ for _ in ()).throw(ValueError('capture failed')))
+    with pytest.raises(ValueError, match='capture failed'):
+        backup.create(plan)
+    assert operations == ['stop', 'start'] and running
+    assert not (parent / plan['id']).exists()
+
+
+def test_capture_resumes_services_and_separates_logs(tmp_path, scope, monkeypatch):
+    plan, volumes, files, containers = scope
+    plan['include_logs'] = True
+    parent = backup.remote_parent(plan)
+    parent.mkdir(parents=True)
+    monkeypatch.setattr(backup, 'check_create', lambda plan: (containers, volumes, files))
+    monkeypatch.setattr(backup, 'project_volumes', lambda plan: volumes)
+    monkeypatch.setattr(backup, 'verify_consumers', lambda *args: None)
+    operations = []
+    running = True
+
+    def docker(operation, *args):
+        nonlocal running
+        operations.append(operation)
+        running = operation == 'start'
+
+    def logs(command, stdout, **kwargs):
+        assert command[3] == 'logs'
+        stdout.write(b'synthetic log\n')
+
+    monkeypatch.setattr(backup, 'docker', docker)
+    monkeypatch.setattr(backup, 'project_containers', lambda plan: [{**c, 'running': running} for c in containers])
+    monkeypatch.setattr(backup.subprocess, 'run', logs)
+    assert 'original services resumed' in backup.create(plan)
+    assert operations == ['stop', 'start']
+    bundle = parent / plan['id']
+    assert set(backup.verify_artifacts(bundle, plan)) == {'state.tar.gz', 'logs.tar.gz', 'manifest.json'}
+    with tarfile.open(bundle / 'logs.tar.gz') as logs_archive:
+        assert set(logs_archive.getnames()) == {f'containers/{name}.log' for name in plan['services']}
+    with tarfile.open(bundle / 'state.tar.gz') as state_archive:
+        assert not any(name.startswith('containers/') for name in state_archive.getnames())
+    assert bundle.stat().st_mode & 0o777 == 0o700
+
+
+def test_versioned_private_jsonl_reporting(tmp_path, scope):
+    plan, _, _, _ = scope
+    directory = make_archive(tmp_path, scope)
+    plan['expected_checksums'] = backup.verify_artifacts(directory, plan)
+    backup.publish(plan, directory)
+    backup.report(plan, 'publish', time.monotonic())
+    backup.report(plan, 'publish', time.monotonic(), 'Backup checksum mismatch.')
+    report = Path(plan['store']) / 'operations.jsonl'
+    success, failure = (json.loads(line) for line in report.read_text().splitlines())
+    assert success['schema_version'] == 1 and success['operation'] == 'backup_store'
+    assert success['status'] == 'success' and success['integrity_verified'] is True
+    assert success['archive_size_bytes'] == (directory / 'state.tar.gz').stat().st_size
+    assert success['timestamp'].endswith('Z') and success['duration_seconds'] >= 0
+    assert failure['status'] == 'failure' and failure['integrity_verified'] is False
+    assert failure['failure'] == 'Backup checksum mismatch.'
+    assert report.stat().st_mode & 0o777 == 0o600
+    assert 'fixture-credential' not in report.read_text()
+
+
+def test_backup_selection_rejects_traversal_and_missing_config(tmp_path, scope):
+    plan, _, _, _ = scope
+    application = {**plan['application'], 'deployment': {'configuration': [{'path': '.env'}]}}
+    external = {key: plan[key] for key in ('project', 'services', 'volumes', 'files')}
+    external['target'] = 'node-01'
+    file = tmp_path / 'backup.yml'
+    file.write_text(yaml.safe_dump(external))
+    file.chmod(0o600)
+    assert validation.backup_selection(tmp_path, 'node-01', application)['volumes'] == plan['volumes']
+    for edit in ({'files': ['../outside']}, {'files': ['other.env']}, {'services': ['api', 'api']}, {'target': 'node-02'}):
+        file.write_text(yaml.safe_dump({**external, **edit}))
+        with pytest.raises(validation.InvalidConfiguration):
+            validation.backup_selection(tmp_path, 'node-01', application)
+
+
+def test_native_backup_selection_and_required_id(tmp_path, scope):
+    plan, _, _, _ = scope
+    external = tmp_path / 'external'
+    inventory = synthetic_installation(external, hosts={'node-01': {'ansible_host': '192.0.2.21'}})
+    policy_path = inventory / 'group_vars/all.yml'
+    policy = yaml.safe_load(policy_path.read_text())
+    policy['sp_ops_capabilities'] = {'backup_create': True, 'docker': True, 'firewall': True}
+    write(policy_path, yaml.safe_dump(policy))
+    application = {**plan['application'], 'checkout': '/srv/example-app', 'target': 'node-01'}
+    write(inventory.parent / 'application.yml', yaml.safe_dump(application))
+    settings = {key: plan[key] for key in ('project', 'services', 'volumes', 'files')}
+    write(inventory.parent / 'backup.yml', yaml.safe_dump({**settings, 'target': 'node-01'}))
+    env = playbook_env(tmp_path, external, 'node-01')
+    env['SP_OPS_CAPABILITIES'] = 'backup_create'
+    valid = native(ROOT, env)
+    assert valid.returncode == 0, valid.stdout + valid.stderr
+    result = subprocess.run(['make', 'provision', 'ENV=lab', 'INSTALLATION=example-a', 'TARGET=node-01',
+                             'CAPABILITIES=backup_create'], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert result.returncode == 2 and 'BACKUP_ID is required' in result.stdout
+
+
+def test_native_store_uses_private_archive_and_reporting(tmp_path, scope):
+    plan, _, _, _ = scope
+    archive = make_archive(tmp_path, scope)
+    directory = backup.remote_parent(plan) / plan['id']
+    directory.parent.mkdir(parents=True, mode=0o700)
+    for parent in (tmp_path, backup.REMOTE_ROOT, backup.REMOTE_ROOT / plan['environment'], directory.parent):
+        parent.chmod(0o711)
+    archive.rename(directory)
+    run = tmp_path / 'run'
+    run.mkdir(mode=0o700)
+    # Execute the real role through a disposable local play, overriding only the
+    # remote staging root to keep all data within the test fixture.
+    program = Path(SPEC.origin).read_text().replace("Path('/var/lib/sp-ops/backups')", f'Path({str(backup.REMOTE_ROOT)!r})')
+    # Local synthetic reports use the same parent and permissions, without root
+    # ownership requirements from the managed-host staging directory.
+    program = program.replace('info.st_uid == 0', 'info.st_uid == os.getuid()')
+    program_file = write(tmp_path / 'backup_state.py', program)
+    playbook = write(tmp_path / 'store.yml', yaml.safe_dump([{
+        'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+        'vars': {'sp_ops_backup': plan, 'sp_ops_backup_plan': {**plan, 'report': True},
+                 'sp_ops_backup_program': "{{ lookup('ansible.builtin.file', " + repr(str(program_file)) + ") }}",
+                 'sp_ops_backup_scratch': str(run),
+                 'sp_ops_backup_remote_directory': str(directory)},
+        'tasks': [{'ansible.builtin.include_role': {'name': 'sp_ops_backup', 'tasks_from': 'backup_store.yml'}}],
+    }]))
+    env = {**os.environ, 'ANSIBLE_CONFIG': str(write(tmp_path / 'ansible.cfg', '')),
+           'ANSIBLE_ROLES_PATH': str(ROOT / 'playbooks/roles'), 'ANSIBLE_HOME': str(tmp_path / 'ansible')}
+    result = subprocess.run([str(ROOT / '.venv/bin/ansible-playbook'), '-i', 'localhost,', str(playbook)],
+                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, umask=0o077)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert backup.verify_artifacts(Path(plan['store']) / plan['id'], plan)
+    host_records = (directory.parent / 'operations.jsonl').read_text().splitlines()
+    store_records = (Path(plan['store']) / 'operations.jsonl').read_text().splitlines()
+    assert json.loads(host_records[-1])['phase'] == 'host_verify'
+    assert json.loads(store_records[-1])['phase'] == 'storage_publish'
+    assert 'fixture-credential' not in result.stdout + result.stderr

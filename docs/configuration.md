@@ -50,13 +50,16 @@ The two names must match the selected directory. An optional
 The recognized keys are `base`, `git`, `admin_access`, `ssh_hardening`, `firewall`,
 `security_updates`, `time_sync`, `logging`, `dns_caching`, `docker`,
 `application_checkout`, `application_initialize`, `application_certificates`
-and `application_deploy`. Omitted capabilities
+and `application_deploy`, `backup_create`, `backup_store`, and
+`backup_restore`. Omitted capabilities
 are disabled. A policy may record an enabled capability for future use.
 The available roles are [base provisioning](base-provisioning.md),
 [time synchronization](time-synchronization.md) and
 [DNS caching](dns-caching.md), [security updates and host logging](updates-logging.md),
 [host firewall and Docker](docker-firewall.md), and
 [application source and certificate delivery](application-delivery.md).
+See [application backup and recovery](application-delivery.md#application-backup-and-recovery)
+for the optional installation-specific backup declaration.
 [Capability decision](adr/0004-capabilities.md)
 
 The connection settings accepted in this phase are `ansible_host`,

@@ -218,3 +218,186 @@ cloning/fetching. Certificate preview validates the full local bundle and
 inspects the remote checkout; absent directories are planned without writing
 them. Apply verifies installed file hashes and ownership. Offline checks and
 focused synthetic tests do not establish live deployment qualification.
+
+## Application backup and recovery
+
+The initial OPS-004 implementation separates `backup_create`, `backup_store`
+and `backup_restore`. Enable and select each independently. It covers the
+approved application's ordinary local Docker named volumes and explicitly
+selected checkout-relative runtime files. It does not back up the entire
+controller, issue certificates, change router or host settings, or start a
+restored application. A separately managed external configuration backup
+remains necessary for recovery after controller loss (issue #27).
+
+Declare `backup.yml` beside `application.yml` in the external installation.
+Use the actual Compose project labels, enabled services, named volumes and
+runtime paths. Example (synthetic):
+
+```yaml
+target: node-01
+project: example-project
+services: [gateway, api, reports, monitor, broker]
+volumes:
+  primary-data: [primary.db]
+  reports-data: [reports.db]
+  monitor-data: [monitor.db]
+  broker-data: []
+  artifact-data: []
+files:
+  - .env
+  - deployments/example-instance/.env
+  - trust/ca.crt
+  - services/api/certs/api.crt
+  - services/api/certs/api.key
+  - services/api/certs/ca.crt
+logs:
+  - runtime/gateway/logs
+  - runtime/broker/logs
+include_logs: false
+```
+
+List every existing project volume, including retained data for a disabled
+service if it exists. Each value is the list of SQLite files relative to the
+volume, including retained legacy databases. Use `[]` for non-database
+volumes. Include all application configuration files and serving files from
+its existing certificate manifest. Private signing keys and external PKI
+state are outside application backup. The service list must match the running
+Compose services; a stopped optional service is never started implicitly.
+An unexpected volume, database, writable bind mount or ignored serving file
+stops the operation. Tracked, read-only application code is recovered from the
+selected Git revision. Declare bind-mounted log directories even when log
+backup is disabled. Optional logs are archived separately; applications do
+not consume them during restore. The initial workflow assumes a dedicated
+checkout, ordinary Docker local volumes under `/var/lib/docker`, and SQLite.
+Other backends, custom storage drivers and external bind mounts need later
+qualification.
+
+### Consistency, security and restore prerequisites
+
+Approve a maintenance window, ensure there is no in-flight provisioning or
+firmware build, and confirm the exact installation and recovery access. The
+backup stops the complete declared running project cleanly through standard
+Docker commands, captures the stopped volume and runtime state, then resumes
+only the previously running containers, even when capture fails. A forced
+stop, unexpected service or foreign volume consumer rejects the backup. If
+SSH or the operating system interrupts the run, inspect and recover the exact
+project with its documented Compose start command before retrying. No
+operator should run concurrent deployments, maintenance or direct Docker
+changes during either operation.
+
+SQLite files and any journal/WAL sidecars are captured together while all
+writers are stopped. The archive is verified after services resume: paths are
+inspected, the declared SQLite inventory is compared with the captured files,
+and `PRAGMA integrity_check` is run on disposable copies. This allows Hub,
+broker credentials, observations and catalog files to share one maintenance
+boundary without assuming cross-database transactions. Runtime sockets are
+excluded by the archive format. Symlinks, hardlinks, special files, and
+unsafe archive paths are refused. File contents, tokens and credentials are
+never printed. Logs, database snapshots and private application configuration
+can contain sensitive information; retain the restrictive permissions.
+
+The archive is standard `tar.gz`, with a JSON manifest and `SHA256SUMS`.
+The manifest records the installation and application identity, selected Git
+revision, captured container image IDs, Compose volume labels, database and
+file declarations, UTC capture time and archive byte sizes/checksums. It
+supports ordinary `jq`/`sha256sum` inspection without a catalog database.
+Backups contain application state, not container images. Retain the compatible
+image/source revisions separately; mixed image builds require review before
+restore. Do not start a recovered copy while another copy of the same identity
+can communicate with production services.
+
+Restore requires a prepared, matching source checkout on the approved
+replacement or isolated target, no running project services, and absent or
+empty project volumes. Existing declared runtime files must be identical to
+those in the selected backup, otherwise restoration stops. The stored archive
+and JSON manifest are verified locally and after guarded transfer. All archive
+paths and SQLite databases are checked before copying into destination
+volumes. Missing ordinary Docker volumes are recreated with the captured
+Compose labels. Numeric volume ownership and file permissions are preserved;
+application files belong to the approved account. Restore does not start
+services, regenerate credentials, overwrite different files, rotate trust or
+restore logs. A failed partial restore must be reviewed before further writes;
+no automatic deletion of persistent data is performed. Startup and independent
+application health/data checks require explicit approval. Initial live
+qualification remains outstanding.
+
+### Operations, storage and reporting
+
+Enable the relevant capability flags in `inventory/group_vars/all.yml` and
+choose one new backup ID per capture. The default destination is the private
+`backups/` directory within the selected external installation on the
+controller. The application host stages the bundle under
+`/var/lib/sp-ops/backups/<environment>/<installation>/<backup-id>/`. The
+controller fetches the verified files over the existing guarded SSH piped
+transport and atomically publishes a verified directory with mode `0700`
+and files mode `0600`. Repeating a store accepts an identical verified bundle;
+a different bundle with the same ID is refused. Capture never replaces an
+existing ID. No automatic pruning or deletion of remote or stored backups is
+performed. Select and qualify storage retention and recovery objectives before
+unattended operation. The initial storage uses restricted access and SSH, no
+additional archive encryption. Replace the storage/publish and retrieval
+step for a future object store; the capture format and restore do not change.
+
+```sh
+make validate ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID=20260101t020000z CHECK=1
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID=20260101t020000z ASK_BECOME_PASS=1
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_store BACKUP_ID=20260101t020000z ASK_BECOME_PASS=1
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_restore BACKUP_ID=20260101t020000z CHECK=1 ASK_BECOME_PASS=1
+```
+
+`CHECK=1` for capture inspects the project without stopping services.
+Storage preview verifies the source without fetching. Restore preview
+transfers the state archive into a private temporary directory, validates
+integrity, destination prerequisites and contents, then removes the staging
+directory without persistent application writes. Normal restore requires
+specific approval. Native equivalents use the same selection environment,
+`SP_OPS_BACKUP_ID`, and `sh playbooks/validate-local.sh provision` with
+`--check` or `--ask-become-pass` where applicable.
+
+Each normal operation writes a versioned JSONL record to `operations.jsonl`
+in the host installation backup directory and/or controller backup directory.
+The phase identifies host capture/source verification, storage publish or
+verification, or host restore and controller restore outcome. Records include
+`schema_version`, `operation`, `phase`, `environment`, `installation`,
+`instance`, `backup_id`, UTC `timestamp`, `status`, `duration_seconds`,
+`archive_size_bytes` (null if unavailable), `integrity_verified` and sanitized
+`failure` (null on success). No archive contents, credentials or command
+output are included. Check-mode operations do not append records. Connection
+loss or an unsafe/unavailable report directory can prevent local reporting;
+inspect the guarded run privately. Use `jq` on the JSONL stream or each
+backup's `manifest.json`; no database or application-specific reader needed.
+
+### Daily scheduling
+
+After unattended SSH authentication and administrative authorization have
+been separately qualified, the same Make operations may run from a standard
+controller user systemd service and timer. Supply an approved external
+configuration and a dedicated local agent or other approved SSH identity;
+never store a sudo password in the unit. The following is an illustrative
+operator-managed service (substitute the actual absolute checkout path):
+
+```ini
+[Unit]
+Description=Capture and store one application backup
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/sp-ops
+ExecStart=/bin/sh -ec 'id=$$(date -u +%%Y%%m%%dt%%H%%M%%Sz); make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_create BACKUP_ID="$$id"; make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=backup_store BACKUP_ID="$$id"'
+```
+
+The matching `sp-ops-backup.timer` can use:
+
+```ini
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Approve the daily downtime and retention plan before enabling the timer.
+A service failure must be investigated rather than silently treated as a
+successful backup. Controller-local applications are outside the guarded
+managed-host path; the control node exclusion remains enforced. No timer is
+installed or enabled automatically.

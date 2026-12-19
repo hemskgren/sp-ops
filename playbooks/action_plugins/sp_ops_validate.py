@@ -43,6 +43,9 @@ CAPABILITIES = {
     "application_certificates": True,
     "application_initialize": True,
     "application_deploy": True,
+    "backup_create": True,
+    "backup_store": True,
+    "backup_restore": True,
 }
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
@@ -274,6 +277,9 @@ def validate_policy(values, environment, installation, requested):
     if "application_deploy" in selected:
         require(enabled.get("docker") and enabled.get("firewall"),
                 "Enable and independently apply Docker and firewall before application deployment.")
+    if {"backup_create", "backup_restore"} & set(selected):
+        require(enabled.get("docker") and enabled.get("firewall"),
+                "Enable and independently apply Docker and firewall before application backup or restore.")
     if "dns_caching" in selected:
         retention = values.get("sp_ops_dns_stale_retention_seconds", 0)
         require(type(retention) is int and 0 <= retention <= 3600,
@@ -387,6 +393,62 @@ def local_command(command, message, **kwargs):
 
 APPLICATION_CAPABILITIES = {"application_checkout", "application_certificates",
                             "application_initialize", "application_deploy"}
+BACKUP_CAPABILITIES = {"backup_create", "backup_store", "backup_restore"}
+
+
+def backup_path(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._/-]+", value)
+            and all(part not in {"", ".", "..", ".git"} for part in value.split("/")),
+            "Use a literal relative backup path without traversal or Git metadata.")
+    return value
+
+
+def backup_selection(install, target, application):
+    values = read_yaml(install / "backup.yml")
+    required = {"target", "project", "services", "volumes", "files"}
+    require(required <= values.keys() <= required | {"logs", "include_logs"},
+            "Declare target, project, services, volumes and files in backup.yml.")
+    require(values["target"] == target, "Backup target must match the selected host alias.")
+    name = re.compile(r"[a-z0-9][a-z0-9_-]*")
+    require(isinstance(values["project"], str) and name.fullmatch(values["project"]),
+            "Select an explicit Compose project name.")
+    services = values["services"]
+    require(isinstance(services, list) and services and all(isinstance(s, str) and name.fullmatch(s) for s in services)
+            and len(services) == len(set(services)), "Declare the unique enabled Compose services.")
+    volumes = values["volumes"]
+    require(isinstance(volumes, dict) and volumes and all(isinstance(v, str) and name.fullmatch(v) for v in volumes),
+            "Declare the Compose volume names and their SQLite database paths.")
+    for paths in volumes.values():
+        require(isinstance(paths, list) and all(isinstance(p, str) for p in paths)
+                and len(paths) == len(set(paths)), "Database paths must be unique relative paths in each volume.")
+        for path in paths:
+            backup_path(path)
+    files = values["files"]
+    logs = values.get("logs", [])
+    for paths in (files, logs):
+        require(isinstance(paths, list) and all(isinstance(p, str) for p in paths)
+                and len(paths) == len(set(paths)), "Declare unique application-relative files and log directories.")
+        for path in paths:
+            backup_path(path)
+    require(files and not any(a == b or a.startswith(b + "/") for a in files for b in logs),
+            "Declare persistent files separately from optional log directories.")
+    require(type(values.get("include_logs", False)) is bool, "include_logs must be a YAML boolean.")
+    if application.get("deployment"):
+        declared = application["deployment"]
+        require(isinstance(declared, dict) and isinstance(declared.get("configuration"), list)
+                and all(isinstance(f, dict) and f.get("path") in files for f in declared["configuration"]),
+                "Include the declared application configuration files in the backup.")
+    manifest_path = install / "certificates.yml"
+    if manifest_path.exists() or manifest_path.is_symlink():
+        manifest = read_yaml(manifest_path)
+        require(isinstance(manifest.get("trust"), str) and isinstance(manifest.get("services"), list)
+                and all(isinstance(service, dict) and {"certificate", "key"} <= service.keys()
+                        for service in manifest["services"]), "Review the existing serving certificate manifest.")
+        certificate_files = [manifest["trust"]] + [service[key] for service in manifest["services"]
+                             for key in ("certificate", "key", "trust_copy") if key in service]
+        require(all(isinstance(path, str) and path in files for path in certificate_files),
+                "Include the existing serving certificate manifest's files in the backup.")
+    return {**values, "logs": logs, "include_logs": values.get("include_logs", False)}
 
 
 def application_selection(install, target):
@@ -1118,7 +1180,10 @@ class ActionModule(ActionBase):
                 application = None
                 certificate_files = None
                 deployment = None
+                backup = None
                 selected = set(item.strip() for item in requested.split(","))
+                require(not os.environ.get("SP_OPS_BACKUP_ID") or selected & BACKUP_CAPABILITIES,
+                        "BACKUP_ID is only used for backup operations.")
                 if selected & APPLICATION_CAPABILITIES:
                     require(list(hosts) == [target], "Application delivery requires one exact host alias.")
                     application = application_selection(install, target)
@@ -1127,6 +1192,17 @@ class ActionModule(ActionBase):
                     if {"application_initialize", "application_deploy"} & selected:
                         deployment = application_deployment(application, install, snapshot,
                             destinations[0]["addresses"], initialize="application_initialize" in selected)
+                if selected & BACKUP_CAPABILITIES:
+                    require(list(hosts) == [target], "Backup and restore require one exact host alias.")
+                    application = application_selection(install, target)
+                    backup = backup_selection(install, target, application)
+                    backup_id = os.environ.get("SP_OPS_BACKUP_ID", "")
+                    require(not provision or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", backup_id),
+                            "Select BACKUP_ID with up to 64 lowercase letters, digits, hyphens or underscores.")
+                    backup.update(id=backup_id, environment=environment, installation=installation,
+                                  owner=effective[target].user,
+                                  application={k: v for k, v in application.items() if k != "deployment"},
+                                  store=str(install / "backups"))
                 if provision or preflight == "1":
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
@@ -1240,6 +1316,13 @@ class ActionModule(ActionBase):
                             for item in certificate_files for parent in Path(item["path"]).parents
                             if str(parent) != "."}, key=lambda path: (path.count("/"), path))
                         result["certificate_trust"] = certificate_files[0]["path"]
+                elif capability in BACKUP_CAPABILITIES:
+                    result["selection"].update(backup=backup, application_owner=effective[target].user,
+                        intended_change={
+                            "backup_create": "Stop the approved application writers, capture consistent state, and resume them.",
+                            "backup_store": "Verify and transfer the selected backup to private controller storage.",
+                            "backup_restore": "Restore the selected backup to empty, stopped application storage without starting services.",
+                        }[capability])
                 elif capability == "security_updates":
                     result["selection"]["intended_change"] = (
                         "Configure daily unattended security updates without automatic reboot."
