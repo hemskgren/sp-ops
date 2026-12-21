@@ -26,12 +26,11 @@ def test_default_make_displays_help():
     assert default.returncode == explicit.returncode == 0
     assert default.stdout == explicit.stdout
     assert "make provision ENV=lab INSTALLATION=example-a TARGET=node-01" in default.stdout
-    assert "make qualify-dns" in default.stdout
 
 
 @pytest.mark.parametrize("target", [
     "validate", "validate-ssh", "preflight", "preflight-interactive",
-    "provision", "qualify-dns",
+    "provision",
 ])
 def test_missing_selection_displays_relevant_usage(target):
     result = run_make(target)
@@ -47,8 +46,8 @@ def test_missing_selection_displays_relevant_usage(target):
     ("preflight", ["CAPABILITIES=base"], "does not accept CAPABILITIES"),
     ("provision", ["CAPABILITIES=base", "CHECK=2"], "accept only 0 or 1"),
     ("provision", ["CAPABILITIES=base", "TIME_ACTION=activate"], "TIME_ACTION accepts"),
+    ("provision", ["CAPABILITIES=baseline", "TIME_ACTION=migrate"], "TIME_ACTION accepts"),
     ("provision", ["CAPABILITIES=time_sync", "TIME_ACTION=unknown"], "TIME_ACTION accepts"),
-    ("qualify-dns", ["CAPABILITIES=dns_caching"], "requires ASK_BECOME_PASS=1"),
 ])
 def test_unsupported_options_are_rejected_before_launch(target, options, message):
     result = run_make(target, *SELECTION, *options)

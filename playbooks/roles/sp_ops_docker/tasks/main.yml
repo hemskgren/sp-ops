@@ -1,12 +1,4 @@
 ---
-- name: Guard the selected container logging limits
-  ansible.builtin.assert:
-    that:
-      - sp_ops_docker_log_max_size_mb is integer
-      - sp_ops_docker_log_max_files is integer
-      - 1 <= sp_ops_docker_log_max_size_mb <= 2**31 - 1
-      - 1 <= sp_ops_docker_log_max_files <= 2**31 - 1
-
 - name: Require the independently applied host firewall
   ansible.builtin.include_role:
     name: sp_ops_firewall

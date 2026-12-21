@@ -8,9 +8,6 @@ operation=validate
 if [ "${1-}" = provision ]; then
     operation=provision
     shift
-elif [ "${1-}" = qualify-dns ]; then
-    operation=qualify_dns
-    shift
 fi
 check=0
 interactive=0
@@ -19,7 +16,7 @@ for option; do
     case "$option:$operation:${SP_OPS_PREFLIGHT-}" in
         --check:provision:*) check=1 ;;
         --vault-become:provision:*) vault=1 ;;
-        --ask-become-pass:provision:*|--ask-become-pass:qualify_dns:*|--ask-become-pass:validate:1)
+        --ask-become-pass:provision:*|--ask-become-pass:validate:1)
             if ! [ -t 0 ] || ! ( : </dev/tty ) 2>/dev/null; then
                 printf '%s\n' 'Run from a terminal to enter the sudo password privately.' >&2
                 exit 2

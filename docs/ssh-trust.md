@@ -79,9 +79,29 @@ outside the checkout and never transfer them to the host. See
 [host preflight](getting-started.md#inspect-a-prepared-host).
 
 Run `ssh-add -l` in the same terminal that will run Make. A new SSH shell
-or tmux window may lack the existing agent environment. If no agent is
-available, start one with `eval "$(ssh-agent -s)"`, then use `ssh-add` with
-the existing approved key path and enter its passphrase privately.
+or tmux window may lack the existing agent environment. On a controller
+using the existing GCR user SSH agent, after login or reboot check the socket
+and explicitly select it in that shell:
+
+```sh
+systemctl --user status gcr-ssh-agent.socket gcr-ssh-agent.service
+export SSH_AUTH_SOCK="/run/user/$(id -u)/gcr/ssh"
+ssh-add -l -E sha256
+```
+
+If the approved key is absent, load it with `ssh-add ~/.ssh/id_ed25519_sp_ops`
+and enter its private-key passphrase when prompted. Compare the listed
+fingerprint with `ssh-keygen -l -E sha256 -f ~/.ssh/id_ed25519_sp_ops.pub`.
+For a new dedicated administrator key, use Ed25519 and 100 KDF rounds
+(`ssh-keygen -t ed25519 -a 100`) and set an operator-entered passphrase. Keep the private key at mode `0600`. To change its passphrase,
+use `ssh-keygen -p -a 100 -f ~/.ssh/id_ed25519_sp_ops` and enter the old and
+new passphrases privately. This preserves the public key. An already-loaded
+agent identity may need to be removed and reloaded to verify the new passphrase.
+GCR keyring passphrase caching depends on the operator's desktop settings;
+verify the loaded identity after reboot before relying on scheduled backups.
+If the controller has no existing agent, use `eval "$(ssh-agent -s)"` and load
+the approved key. See [daily scheduling](application-delivery.md#daily-scheduling)
+for the separate sudo credential and user service environment.
 
 ## Handle changed host keys
 

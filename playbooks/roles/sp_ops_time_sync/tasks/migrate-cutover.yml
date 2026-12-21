@@ -1,0 +1,161 @@
+---
+- name: Recheck the inspected daemon identity before replacing the policy
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, show, -p, MainPID, -p, ExecMainStartTimestamp,
+           chrony.service]
+  changed_when: false
+  register: sp_ops_time_sync_service_now
+
+- name: Recheck the staged main configuration before replacing the policy
+  ansible.builtin.stat:
+    path: /etc/chrony/chrony.conf
+    follow: false
+    checksum_algorithm: sha256
+  register: sp_ops_time_sync_current_main
+
+- name: Recheck current active source files
+  ansible.builtin.find:
+    paths: /etc/chrony/sources.d
+    patterns: '*.sources'
+    file_type: any
+    hidden: true
+    get_checksum: true
+    checksum_algorithm: sha256
+  register: sp_ops_time_sync_current_sources
+
+- name: Require only inspected original files and the warming file
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_service_now.stdout == sp_ops_time_sync_service.stdout
+      - >-
+        sp_ops_time_sync_current_sources.skipped_paths | default({})
+        | length == 0
+      - >-
+        sp_ops_time_sync_current_sources.files | map(attribute='path') | list
+        | sort == (sp_ops_time_sync_original_files
+                   | map(attribute='path') | list
+                   + ['/etc/chrony/sources.d/09-sp-ops-warm.sources']) | sort
+
+- name: Require the inspected policy files to be unchanged
+  ansible.builtin.assert:
+    that:
+      - current.isreg | default(false)
+      - current.uid == item.uid
+      - current.gid == item.gid
+      - current.mode == item.mode
+      - current.nlink == 1
+      - current.checksum == item.checksum
+      - current.inode == item.inode
+      - current.mtime == item.mtime
+      - current.ctime == item.ctime
+  loop: >-
+    {{ [sp_ops_time_sync_staged_main.stat] + sp_ops_time_sync_original_files }}
+  loop_control:
+    label: "{{ item.path }}"
+  vars:
+    current: >-
+      {{ ([sp_ops_time_sync_current_main.stat] +
+          sp_ops_time_sync_current_sources.files)
+         | selectattr('path', 'equalto', item.path) | first }}
+
+- name: Inspect static network and resolver state before cutover
+  ansible.builtin.include_tasks: migrate-network.yml
+
+- name: Require unchanged addressing, routing and DNS policy before cutover
+  ansible.builtin.assert:
+    that: sp_ops_time_sync_network_state == sp_ops_time_sync_network_before
+    fail_msg: Network or resolver state changed during source warming.
+
+- name: Mark the beginning of persistent policy replacement
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_cutover_started: true
+
+- name: Retire backed up original sources and the warming file
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{ sp_ops_time_sync_original_files | map(attribute='path') | list
+       + ['/etc/chrony/sources.d/09-sp-ops-warm.sources'] }}
+
+- name: Install only the explicitly approved active source file
+  ansible.builtin.copy:
+    dest: /etc/chrony/sources.d/90-sp-ops.sources
+    content: |
+      # BEGIN ANSIBLE MANAGED BLOCK
+      {% for line in sp_ops_time_sync_approved_lines %}
+      {{ line }}
+      {% endfor %}
+      # END ANSIBLE MANAGED BLOCK
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Install the parsed isolated configuration
+  ansible.builtin.copy:
+    dest: /etc/chrony/chrony.conf
+    content: "{{ sp_ops_time_sync_migration_config }}"
+    owner: root
+    group: "{{ sp_ops_time_sync_file.stat.gid }}"
+    mode: "{{ sp_ops_time_sync_file.stat.mode }}"
+    validate: >-
+      /bin/bash -o pipefail -c
+      '/bin/cat -- "$1" | /usr/sbin/chronyd -p -f /dev/stdin'
+      -- "%s"
+
+- name: Ensure the persistent policy predates the new daemon start
+  ansible.builtin.pause:
+    seconds: 2
+
+- name: Mark the beginning of the controlled daemon restart
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_restart_started: true
+
+- name: Restart Chrony once and bound synchronization to 90 seconds
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - '90'
+      - /bin/sh
+      - -ec
+      - >-
+        /usr/bin/systemctl restart chrony.service &&
+        exec /usr/bin/chronyc waitsync 18 0.1 0 5
+  changed_when: true
+
+- name: Verify measured synchronization after restart
+  ansible.builtin.include_tasks: observe.yml
+
+- name: Verify the exact isolated policy and all surviving sources
+  ansible.builtin.include_tasks: isolation.yml
+
+- name: Check kernel synchronization after restart
+  ansible.builtin.command:
+    argv: [/usr/bin/timedatectl, show, -p, NTPSynchronized]
+  changed_when: false
+  register: sp_ops_time_sync_kernel_clock
+
+- name: Require a new daemon and bounded remaining correction
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_service.stdout != sp_ops_time_sync_service_now.stdout
+      - >-
+        sp_ops_time_sync_main.content | b64decode ==
+        sp_ops_time_sync_migration_config
+      - sp_ops_time_sync_measured_offset | float | abs <= 0.1
+      - "'NTPSynchronized=yes' in sp_ops_time_sync_kernel_clock.stdout_lines"
+
+- name: Inspect static network and resolver state after migration
+  ansible.builtin.include_tasks: migrate-network.yml
+
+- name: Require unchanged addressing, routing and DNS policy
+  ansible.builtin.assert:
+    that: sp_ops_time_sync_network_state == sp_ops_time_sync_network_before
+    fail_msg: Network or resolver state changed during Chrony migration.
+
+- name: Report successful managed Chrony migration
+  ansible.builtin.debug:
+    msg:
+      selected_source: "{{ sp_ops_time_sync_source }}"
+      remaining_correction_seconds: "{{ sp_ops_time_sync_measured_offset }}"
+      recovery_directory: "{{ sp_ops_time_sync_backup.path }}"

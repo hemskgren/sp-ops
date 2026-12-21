@@ -1,133 +1,8 @@
 ---
-- name: Inspect the application checkout and its parent
-  ansible.builtin.stat:
-    path: "{{ item }}"
-    follow: false
-  loop: [/srv, "{{ sp_ops_application.checkout }}"]
-  register: sp_ops_app_checkout_paths
-
-- name: Require a safe dedicated checkout path
-  ansible.builtin.assert:
-    that:
-      - sp_ops_app_checkout_paths.results[0].stat.isdir | default(false)
-      - sp_ops_app_checkout_paths.results[0].stat.pw_name == 'root'
-      - not sp_ops_app_checkout_paths.results[0].stat.wgrp
-      - not sp_ops_app_checkout_paths.results[0].stat.woth
-      - >-
-        not sp_ops_app_checkout_paths.results[1].stat.exists
-        or (sp_ops_app_checkout_paths.results[1].stat.isdir | default(false)
-            and sp_ops_app_checkout_paths.results[1].stat.pw_name
-                == sp_ops_application_owner
-            and not sp_ops_app_checkout_paths.results[1].stat.wgrp
-            and not sp_ops_app_checkout_paths.results[1].stat.woth)
-    fail_msg: Select a dedicated, operator-owned checkout under /srv.
-
-- name: Inspect existing application Git metadata
-  ansible.builtin.stat:
-    path: "{{ sp_ops_application.checkout }}/.git"
-    follow: false
-  register: sp_ops_app_checkout_git
-  when: sp_ops_app_checkout_paths.results[1].stat.exists
-
-- name: Inspect entries in an existing checkout directory
-  ansible.builtin.find:
-    paths: "{{ sp_ops_application.checkout }}"
-    hidden: true
-    recurse: false
-    file_type: any
-  register: sp_ops_app_checkout_entries
-  when: sp_ops_app_checkout_paths.results[1].stat.exists
-
-- name: Determine whether an existing clone is present
-  ansible.builtin.set_fact:
-    sp_ops_app_checkout_has_git: >-
-      {{ sp_ops_app_checkout_git.stat.exists | default(false) }}
-    sp_ops_app_checkout_empty: >-
-      {{ not sp_ops_app_checkout_paths.results[1].stat.exists
-         or sp_ops_app_checkout_entries.matched | default(0) == 0
-         or (sp_ops_app_checkout_git.stat.exists | default(false)
-             and sp_ops_app_checkout_entries.matched == 1) }}
-
-- name: Refuse unmanaged directories
-  ansible.builtin.assert:
-    that: sp_ops_app_checkout_has_git or sp_ops_app_checkout_empty
-    fail_msg: Review the existing unmanaged application directory.
-
-- name: Require existing checkouts to have normal Git metadata
-  ansible.builtin.assert:
-    that:
-      - sp_ops_app_checkout_git.stat.isdir | default(false)
-      - sp_ops_app_checkout_git.stat.pw_name == sp_ops_application_owner
-      - not sp_ops_app_checkout_git.stat.wgrp
-      - not sp_ops_app_checkout_git.stat.woth
-    fail_msg: Review the existing directory or incomplete clone separately.
-  when: sp_ops_app_checkout_has_git
-
-- name: Inspect the existing application repository origin
-  ansible.builtin.command:
-    argv: [/usr/bin/git, remote, get-url, origin]
-    chdir: "{{ sp_ops_application.checkout }}"
-  environment: "{{ sp_ops_app_checkout_git_environment }}"
-  become: false
+- name: Inspect the existing application checkout before selecting a revision
+  ansible.builtin.include_tasks: verify.yml
   vars:
-    ansible_become: false
-  check_mode: false
-  changed_when: false
-  register: sp_ops_app_checkout_origin
-  failed_when: >-
-    sp_ops_app_checkout_origin.rc != 0
-    or sp_ops_app_checkout_origin.stdout != sp_ops_application.repository
-  when: sp_ops_app_checkout_has_git
-
-- name: Reject redirected Git worktrees and metadata
-  ansible.builtin.command:
-    argv: [/usr/bin/git, rev-parse, "{{ item.option }}"]
-    chdir: "{{ sp_ops_application.checkout }}"
-  environment: "{{ sp_ops_app_checkout_git_environment }}"
-  become: false
-  vars:
-    ansible_become: false
-  check_mode: false
-  changed_when: false
-  loop:
-    - option: --show-toplevel
-      expected: "{{ sp_ops_application.checkout }}"
-    - option: --absolute-git-dir
-      expected: "{{ sp_ops_application.checkout }}/.git"
-  register: sp_ops_app_checkout_location
-  failed_when: >-
-    sp_ops_app_checkout_location.rc != 0
-    or sp_ops_app_checkout_location.stdout != item.expected
-  when: sp_ops_app_checkout_has_git
-
-- name: Require a clean tracked application checkout
-  ansible.builtin.command:
-    argv: [/usr/bin/git, status, --porcelain, --untracked-files=no]
-    chdir: "{{ sp_ops_application.checkout }}"
-  environment: "{{ sp_ops_app_checkout_git_environment }}"
-  become: false
-  vars:
-    ansible_become: false
-  check_mode: false
-  changed_when: false
-  register: sp_ops_app_checkout_status
-  failed_when: >-
-    sp_ops_app_checkout_status.rc != 0
-    or sp_ops_app_checkout_status.stdout != ''
-  when: sp_ops_app_checkout_has_git and not sp_ops_app_checkout_empty
-
-- name: Read the current application revision
-  ansible.builtin.command:
-    argv: [/usr/bin/git, rev-parse, --verify, HEAD]
-    chdir: "{{ sp_ops_application.checkout }}"
-  environment: "{{ sp_ops_app_checkout_git_environment }}"
-  become: false
-  vars:
-    ansible_become: false
-  check_mode: false
-  changed_when: false
-  register: sp_ops_app_checkout_before
-  when: sp_ops_app_checkout_has_git
+    sp_ops_app_checkout_allow_update: true
 
 - name: Inspect whether the current revision is detached
   ansible.builtin.command:
@@ -154,6 +29,10 @@
 - name: Clone the explicitly approved application repository
   ansible.builtin.command:
     argv:
+      - /bin/sh
+      - -ec
+      - 'umask 022; exec "$@"'
+      - --
       - /usr/bin/git
       - -c
       - core.hooksPath=/dev/null
@@ -162,6 +41,7 @@
       - --no-recurse-submodules
       - "{{ sp_ops_application.repository }}"
       - "{{ sp_ops_application.checkout }}"
+    expand_argument_vars: false
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
   vars:
@@ -173,8 +53,10 @@
 
 - name: Fetch without rewriting existing application refs
   ansible.builtin.command:
-    argv: [/usr/bin/git, -c, http.sslVerify=true, fetch, --tags, origin]
+    argv: [/bin/sh, -ec, 'umask 022; exec "$@"', --,
+           /usr/bin/git, -c, http.sslVerify=true, fetch, --tags, origin]
     chdir: "{{ sp_ops_application.checkout }}"
+    expand_argument_vars: false
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
   vars:
@@ -208,15 +90,18 @@
 
 - name: Select the approved Git commit without overwriting ignored files
   ansible.builtin.command:
-    argv: [/usr/bin/git, -c, core.hooksPath=/dev/null, checkout,
+    argv: [/bin/sh, -ec, 'umask 022; exec "$@"', --,
+           /usr/bin/git, -c, core.hooksPath=/dev/null, checkout,
            --detach, --no-overwrite-ignore,
            "{{ sp_ops_application.version.commit }}"]
     chdir: "{{ sp_ops_application.checkout }}"
+    expand_argument_vars: false
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
   vars:
     ansible_become: false
   changed_when: true
+  register: sp_ops_app_checkout_selected
   when:
     - not ansible_check_mode
     - >-
@@ -224,21 +109,42 @@
       or sp_ops_app_checkout_before.stdout != sp_ops_application.version.commit
       or sp_ops_app_checkout_branch.rc == 0
 
-- name: Verify the exact selected Git commit
+- name: Check whether the checkout contains only source files
   ansible.builtin.command:
-    argv: [/usr/bin/git, rev-parse, --verify, HEAD]
+    argv: [/usr/bin/git, status, --porcelain, --ignored,
+           --untracked-files=normal]
     chdir: "{{ sp_ops_application.checkout }}"
   environment: "{{ sp_ops_app_checkout_git_environment }}"
   become: false
   vars:
     ansible_become: false
-  check_mode: false
   changed_when: false
-  register: sp_ops_app_checkout_verified
-  failed_when: >-
-    sp_ops_app_checkout_verified.rc != 0
-    or sp_ops_app_checkout_verified.stdout != sp_ops_application.version.commit
+  register: sp_ops_app_checkout_runtime_files
+  no_log: true
   when: not ansible_check_mode
+
+- name: Remove group and other write access from a source-only checkout
+  ansible.builtin.file:
+    path: "{{ sp_ops_application.checkout }}"
+    state: directory
+    recurse: true
+    follow: false
+    mode: 'go-w'
+  become: false
+  vars:
+    ansible_become: false
+  register: sp_ops_app_checkout_permissions
+  when:
+    - not ansible_check_mode
+    - sp_ops_app_checkout_runtime_files.stdout == ''
+
+- name: Verify the checkout meets the same requirements as application delivery
+  ansible.builtin.include_tasks: verify.yml
+  when:
+    - not ansible_check_mode
+    - >-
+      sp_ops_app_checkout_selected.changed | default(false)
+      or sp_ops_app_checkout_permissions.changed | default(false)
 
 - name: Report the application checkout preview
   ansible.builtin.debug:

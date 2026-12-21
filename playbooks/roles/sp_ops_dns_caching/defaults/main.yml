@@ -1,0 +1,3 @@
+---
+# Existing public configuration name retained for compatibility.
+sp_ops_dns_stale_retention_seconds: 0  # noqa: var-naming[no-role-prefix]

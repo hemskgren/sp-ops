@@ -1,0 +1,3 @@
+---
+# Existing public configuration name retained for compatibility.
+sp_ops_journal_max_use_mb: 256  # noqa: var-naming[no-role-prefix]

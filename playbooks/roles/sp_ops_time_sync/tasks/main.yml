@@ -3,7 +3,7 @@
   ansible.builtin.assert:
     that:
       - sp_ops_ntp_policy in ['preserve', 'provider', 'explicit']
-      - sp_ops_time_action in ['stage', 'activate', 'verify']
+      - sp_ops_time_action in ['stage', 'activate', 'verify', 'migrate']
       - sp_ops_ntp_policy == 'explicit' or sp_ops_time_action == 'verify'
 
 - name: Check that the existing chrony service is active
@@ -22,7 +22,8 @@
 
 - name: Read timezone and RTC convention without changing either
   ansible.builtin.command:
-    argv: [/usr/bin/timedatectl, show, -p, Timezone, -p, LocalRTC]
+    argv: [/usr/bin/timedatectl, show, -p, Timezone, -p, LocalRTC,
+           -p, NTPSynchronized]
   check_mode: false
   changed_when: false
   register: sp_ops_time_sync_clock
@@ -80,7 +81,7 @@
       }}
   when:
     - sp_ops_ntp_policy == 'explicit'
-    - sp_ops_time_action in ['activate', 'verify']
+    - sp_ops_time_action in ['activate', 'verify', 'migrate']
 
 - name: Verify the isolated Chrony source policy
   ansible.builtin.include_tasks: isolation.yml
@@ -91,3 +92,7 @@
 - name: Activate staged sources on the existing daemon
   ansible.builtin.include_tasks: activate.yml
   when: sp_ops_time_action == 'activate'
+
+- name: Migrate a synchronized host to explicit Chrony sources
+  ansible.builtin.include_tasks: migrate.yml
+  when: sp_ops_time_action == 'migrate'

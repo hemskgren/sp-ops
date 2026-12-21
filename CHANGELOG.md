@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- Added explicit host baseline provisioning and an independently approved
+  Chrony migration with no-step verification and recovery.
+- Simplified application checkout, initialization, certificate delivery and
+  deployment checks. Support shared checkouts at one pinned revision with
+  independent application identities and state.
+- Display authenticated target identity before provisioning and improve
+  permission diagnostics and existing SSH/Vault operator guidance.
+
 - Added opt-in UFW host and Docker ingress protection, reviewed Docker
   package versions, local-only daemon access and bounded container logs.
 
@@ -10,8 +18,8 @@
 - Added opt-in systemd-resolved host DNS caching without replacing DHCP,
   upstream, per-link or split-DNS settings. Stale retention is disabled by
   default and is separately configurable.
-- Added a guarded, isolated DNS qualification workflow for application-path
-  positive and negative caching, stale retention, upstream recovery and cleanup.
+- Use native resolver configuration, service and cache checks for host DNS
+  qualification. Removed the advanced synthetic DNS qualification workflow.
 - Resolved is reloaded when supported, with restart fallback only after a
   managed policy change.
 

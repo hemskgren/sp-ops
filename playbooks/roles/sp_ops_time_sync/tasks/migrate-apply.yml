@@ -1,0 +1,222 @@
+---
+- name: Create a private recovery directory on the selected host
+  ansible.builtin.tempfile:
+    state: directory
+    path: /root
+    prefix: sp-ops-chrony.
+  register: sp_ops_time_sync_backup
+
+- name: Preserve the original Chrony configuration and active source files
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ sp_ops_time_sync_backup.path }}/{{ item.path | basename }}"
+    remote_src: true
+    mode: preserve
+  loop: >-
+    {{ [sp_ops_time_sync_original_main_stat]
+       + sp_ops_time_sync_original_files }}
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Require exact recovery copies before any changes
+  ansible.builtin.stat:
+    path: "{{ sp_ops_time_sync_backup.path }}/{{ item.path | basename }}"
+    follow: false
+    checksum_algorithm: sha256
+  register: sp_ops_time_sync_backup_checked
+  failed_when: >-
+    not sp_ops_time_sync_backup_checked.stat.isreg | default(false)
+    or sp_ops_time_sync_backup_checked.stat.checksum != item.checksum
+    or sp_ops_time_sync_backup_checked.stat.mode != item.mode
+  loop: >-
+    {{ [sp_ops_time_sync_original_main_stat]
+       + sp_ops_time_sync_original_files }}
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Record the private recovery location
+  ansible.builtin.debug:
+    msg: "Chrony recovery files: {{ sp_ops_time_sync_backup.path }}"
+
+- name: Initialize migration recovery state
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_cutover_started: false
+    sp_ops_time_sync_restart_started: false
+
+- name: Warm and migrate the approved time sources
+  block:
+    - name: Disable automatic stepping without stepping the clock
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, makestep, '1', '0']
+      register: sp_ops_time_sync_disable_step
+      changed_when: true
+      failed_when: >-
+        sp_ops_time_sync_disable_step.rc != 0
+        or '200 OK' not in sp_ops_time_sync_disable_step.stdout_lines
+
+    - name: Persist the no-step policy while retaining all existing sources
+      ansible.builtin.copy:
+        dest: /etc/chrony/chrony.conf
+        content: "{{ sp_ops_time_sync_recovery_config }}"
+        owner: root
+        group: "{{ sp_ops_time_sync_original_main_stat.gid }}"
+        mode: "{{ sp_ops_time_sync_original_main_stat.mode }}"
+        # Chrony AppArmor restricts temporary file paths; validate via stdin.
+        validate: >-
+          /bin/bash -o pipefail -c
+          '/bin/cat -- "$1" | /usr/sbin/chronyd -p -f /dev/stdin'
+          -- "%s"
+      register: sp_ops_time_sync_recovery_staged
+
+    - name: Record the staged no-step main configuration
+      ansible.builtin.stat:
+        path: /etc/chrony/chrony.conf
+        follow: false
+        checksum_algorithm: sha256
+      register: sp_ops_time_sync_staged_main
+
+    - name: Add approved sources as unselectable candidates
+      ansible.builtin.copy:
+        dest: /etc/chrony/sources.d/09-sp-ops-warm.sources
+        content: |
+          {% for line in sp_ops_time_sync_approved_lines %}
+          {{ line ~ (' iburst' if line.startswith('server ') else '') ~
+             ' noselect' }}
+          {% endfor %}
+        owner: root
+        group: root
+        mode: '0644'
+        force: false
+      register: sp_ops_time_sync_warm_file
+
+    - name: Require the warming file to be newly created
+      ansible.builtin.assert:
+        that: sp_ops_time_sync_warm_file.changed
+        fail_msg: A concurrent source file appeared. Review before retrying.
+
+    - name: Load unselectable sources and retain the incumbent
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, reload, sources]
+      changed_when: true
+      register: sp_ops_time_sync_reload
+      failed_when: >-
+        sp_ops_time_sync_reload.rc != 0
+        or '200 OK' not in sp_ops_time_sync_reload.stdout_lines
+
+    - name: Wait for at least six samples from an approved source
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, -N, -c, sourcestats]
+      changed_when: false
+      register: sp_ops_time_sync_warm_stats
+      until: >-
+        sp_ops_time_sync_warm_stats.stdout_lines
+        | select('match', sp_ops_time_sync_warm_pattern) | list | length > 0
+      retries: 36
+      delay: 5
+      vars:
+        sp_ops_time_sync_warm_pattern: >-
+          {{ '(?im)^(' ~ (sp_ops_time_sync_migration_names
+             | map('regex_escape') | join('|'))
+             ~ ')[.]?,([6-9]|[1-9][0-9]+),' }}
+
+    - name: Confirm the incumbent remained synchronized during warming
+      ansible.builtin.include_tasks: observe.yml
+
+    - name: Require the incumbent to be selected before handover
+      ansible.builtin.assert:
+        that:
+          - sp_ops_time_sync_synchronized
+          - sp_ops_time_sync_source == sp_ops_time_sync_incumbent
+        fail_msg: Incumbent synchronization changed during source warming.
+
+    - name: Identify sampled numeric source addresses
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, -n, -c, sourcestats]
+      changed_when: false
+      register: sp_ops_time_sync_numeric_stats
+
+    - name: Resolve each sampled address to its original Chrony name
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, sourcename, "{{ item.split(',')[0] }}"]
+      changed_when: false
+      loop: >-
+        {{ sp_ops_time_sync_numeric_stats.stdout_lines
+           | select('match', '^[0-9a-fA-F:.]+,([6-9]|[1-9][0-9]+),')
+           | list }}
+      register: sp_ops_time_sync_sampled_names
+
+    - name: Initialize qualified warmed source selection
+      ansible.builtin.set_fact:
+        sp_ops_time_sync_warmed_member: ''
+
+    - name: Select a qualified warmed source by its original name
+      ansible.builtin.set_fact:
+        sp_ops_time_sync_warmed_member: "{{ item.item.split(',')[0] }}"
+      loop: "{{ sp_ops_time_sync_sampled_names.results }}"
+      loop_control:
+        label: "{{ item.item.split(',')[0] }}"
+      when:
+        - sp_ops_time_sync_warmed_member | length == 0
+        - >-
+          item.stdout_lines | last | trim | lower | regex_replace('[.]$', '')
+          in sp_ops_time_sync_migration_names
+
+    - name: Require a sampled approved source address
+      ansible.builtin.assert:
+        that: sp_ops_time_sync_warmed_member | length > 0
+        fail_msg: No sampled address belongs to the approved sources.
+
+    - name: Allow and prefer the qualified warmed member
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, selectopts,
+               "{{ sp_ops_time_sync_warmed_member }}", -noselect, +prefer]
+      changed_when: true
+      register: sp_ops_time_sync_select
+      failed_when: >-
+        sp_ops_time_sync_select.rc != 0
+        or '200 OK' not in sp_ops_time_sync_select.stdout_lines
+
+    - name: Reevaluate the best source without stepping
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, reselect]
+      changed_when: true
+      register: sp_ops_time_sync_reselect
+      failed_when: >-
+        sp_ops_time_sync_reselect.rc != 0
+        or '200 OK' not in sp_ops_time_sync_reselect.stdout_lines
+
+    - name: Wait for synchronization to a warmed approved source
+      ansible.builtin.command:
+        argv: [/usr/bin/chronyc, -N, -c, sources]
+      changed_when: false
+      register: sp_ops_time_sync_handover
+      until: >-
+        sp_ops_time_sync_handover.stdout_lines | map('split', ',')
+        | selectattr('1', 'equalto', '*') | map(attribute='2') | map('lower')
+        | map('regex_replace', '[.]$', '')
+        | intersect(sp_ops_time_sync_migration_names) | length == 1
+      retries: 18
+      delay: 5
+
+    - name: Verify the warmed source and remaining clock correction
+      ansible.builtin.include_tasks: observe.yml
+
+    - name: Require a healthy approved incumbent before cutover
+      ansible.builtin.assert:
+        that:
+          - sp_ops_time_sync_approved
+          - sp_ops_time_sync_measured_offset | float | abs <= 0.1
+
+    - name: Recheck and install the isolated policy
+      ansible.builtin.include_tasks: migrate-cutover.yml
+
+  rescue:
+    - name: Restore the previous Chrony policy and synchronization
+      ansible.builtin.include_tasks: migrate-rollback.yml
+
+    - name: Report unsuccessful migration after recovery
+      ansible.builtin.fail:
+        msg: >-
+          Chrony migration failed. Previous configuration and synchronization
+          recovered. Review runtime step policy. Recovery files retained at
+          {{ sp_ops_time_sync_backup.path }}. Review before retrying.

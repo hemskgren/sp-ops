@@ -1,0 +1,57 @@
+---
+- name: Determine whether a preview must wait for actual firewall changes
+  ansible.builtin.set_fact:
+    sp_ops_wait_for_firewall: >-
+      {{ ansible_check_mode and sp_ops_selected_capability == 'docker'
+         and 'firewall' in sp_ops_completed_capabilities
+         and (sp_ops_firewall_package.stdout | default('') != 'installed'
+              or 'Status: inactive' in
+                 (sp_ops_firewall_status.stdout | default(''))
+              or sp_ops_firewall_rules.changed | default(false)) }}
+
+- name: Explain an incomplete Docker preview
+  ansible.builtin.debug:
+    msg: >-
+      Docker preview is blocked until the firewall is actually applied
+      and verified.
+      Docker will repeat its prerequisite and package checks during apply.
+  when:
+    - sp_ops_failed_capabilities | length == 0
+    - sp_ops_wait_for_firewall
+
+- name: Execute the selected capability
+  when:
+    - sp_ops_failed_capabilities | length == 0
+    - not sp_ops_wait_for_firewall
+  block:
+    - name: Report capability starting
+      ansible.builtin.debug:
+        msg: "{{ sp_ops_selected_capability }}: starting"
+
+    - name: Run the selected role
+      ansible.builtin.include_role:
+        name: >-
+          {{ sp_ops_role_names.get(sp_ops_selected_capability,
+                                   'sp_ops_' ~ sp_ops_selected_capability) }}
+        tasks_from: >-
+          {{ 'initialize.yml' if sp_ops_selected_capability ==
+             'application_initialize' else 'main.yml' }}
+      vars:
+        sp_ops_role_names:
+          application_checkout: sp_ops_app_checkout
+          application_certificates: sp_ops_app_certificates
+          application_initialize: sp_ops_app_deploy
+          application_deploy: sp_ops_app_deploy
+          backup_create: sp_ops_backup
+          backup_store: sp_ops_backup
+          backup_restore: sp_ops_backup
+
+    - name: Record completed capability
+      ansible.builtin.set_fact:
+        sp_ops_completed_capabilities: >-
+          {{ sp_ops_completed_capabilities + [sp_ops_selected_capability] }}
+  rescue:
+    - name: Record failed capability and stop subsequent writes
+      ansible.builtin.set_fact:
+        sp_ops_failed_capabilities: >-
+          {{ sp_ops_failed_capabilities + [sp_ops_selected_capability] }}

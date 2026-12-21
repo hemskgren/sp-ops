@@ -1,0 +1,22 @@
+---
+- name: Inspect addresses, routes and resolver settings
+  ansible.builtin.command:
+    argv: "{{ item }}"
+  changed_when: false
+  check_mode: false
+  loop:
+    - [/usr/sbin/ip, -brief, address, show]
+    - [/usr/sbin/ip, -4, route, show, table, all]
+    - [/usr/sbin/ip, -6, route, show, table, all]
+    - [/usr/bin/resolvectl, dns]
+    - [/usr/bin/resolvectl, domain]
+    - [/usr/bin/resolvectl, default-route]
+    - [/usr/bin/readlink, -f, /etc/resolv.conf]
+    - [/usr/bin/sha256sum, /etc/resolv.conf]
+  register: sp_ops_time_sync_network
+
+- name: Exclude dynamic expiry counters from the network comparison
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_network_state: >-
+      {{ sp_ops_time_sync_network.results | map(attribute='stdout')
+         | map('regex_replace', ' expires [0-9]+sec', '') | list }}

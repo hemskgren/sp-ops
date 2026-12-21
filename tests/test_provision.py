@@ -1,5 +1,6 @@
 """Exercise the guarded role through its native module connection."""
 
+import json
 import shlex
 import shutil
 import subprocess
@@ -20,6 +21,10 @@ MAKE = ["make", "provision", "ENV=lab", "INSTALLATION=example-a", "TARGET=node-0
     (["TARGET="], {}, "explicit ENV, INSTALLATION"),
     (["CAPABILITIES="], {"base": True}, "explicit ENV, INSTALLATION"),
     (["CAPABILITIES=missing"], {}, "Unknown, blank or duplicate"),
+    (["CAPABILITIES=baseline"], {"application_checkout": True}, "No host baseline capabilities"),
+    (["CAPABILITIES=baseline"], {"base": True, "docker": True}, "firewall capability"),
+    (["CAPABILITIES=baseline,base"], {"base": True}, "Unknown, blank or duplicate"),
+    (["CAPABILITIES=base,git"], {"base": True, "git": True}, "Select one available capability or baseline"),
     (["CAPABILITIES=admin_access"], {"admin_access": True}, "unavailable"),
     (["CAPABILITIES=docker"], {"docker": True}, "firewall capability"),
     (["CAPABILITIES=application_checkout"], {"application_checkout": True}, "Cannot read application.yml"),
@@ -51,8 +56,8 @@ def enable(inventory, policy):
 def test_docker_version_and_logging_policy_renders(ansible_plugins):
     role = ROOT / "playbooks/roles/sp_ops_docker/vars/main.yml"
     policy = yaml.safe_load(role.read_text())
-    templar = Templar(variables={**policy, "sp_ops_docker_log_max_size_mb": 20,
-                                 "sp_ops_docker_log_max_files": 5})
+    defaults = yaml.safe_load((role.parent.parent / "defaults/main.yml").read_text())
+    templar = Templar(variables={**policy, **defaults})
     specs = templar.template(trust_as_template(policy["sp_ops_docker_package_specs"]))
     assert specs == [f"{name}={version}" for name, version in policy["sp_ops_docker_versions"].items()]
     options = policy["sp_ops_docker_daemon_policy"]["log-opts"]
@@ -255,6 +260,35 @@ fi
     return checkout
 
 
+@pytest.mark.parametrize("case", ["base-root"])
+def test_application_capability_dispatch(ssh_service, tmp_path, case):
+    from test_application_delivery import deployment_settings
+
+    route, public, _ = ssh_service
+    external = tmp_path / "external"
+    inventory = synthetic_installation(external, hosts={"node-01": {
+        "ansible_host": "127.0.0.1", "ansible_port": route.port, "ansible_user": route.user}})
+    enable(inventory, {"application_checkout": True, "application_initialize": True})
+    (inventory.parent / "ssh").mkdir(mode=0o700)
+    write(inventory.parent / "ssh/known_hosts", f"[127.0.0.1]:{route.port} {public}")
+    application = deployment_settings({"kind": "local", "hub_id": "example-hub",
+        "instance": "example-instance", "target": "node-01", "checkout": "/srv/example-app",
+        "repository": "https://example.test/owner/application.git", "version": {"commit": "1" * 40}})
+    application["deployment"]["health"] = ["https://127.0.0.1:8443/health"]
+    write(inventory.parent / "application.yml", yaml.safe_dump(application))
+    checkout = role_fixture(tmp_path, route.port, case)
+    for capability, role, task_file in [("application_checkout", "sp_ops_app_checkout", "main.yml"),
+                                        ("application_initialize", "sp_ops_app_deploy", "initialize.yml")]:
+        marker = tmp_path / capability
+        write(checkout / f"playbooks/roles/{role}/tasks/{task_file}", yaml.safe_dump([{
+            "name": "Verify selected application capability", "ansible.builtin.assert": {
+                "that": [f"sp_ops_selected_capability == '{capability}'", "sp_ops_application.hub_id == 'example-hub'"]}},
+            {"name": "Record selected role", "ansible.builtin.file": {"path": str(marker), "state": "touch", "mode": "0600"}}]))
+        result = subprocess.run(MAKE + [f"CAPABILITIES={capability}"], cwd=checkout,
+            env=playbook_env(tmp_path, external, "node-01"), text=True, capture_output=True, timeout=45)
+        assert result.returncode == 0 and marker.exists(), result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("case", ["base-vault", "base-vault-wrong", "base-vault-unlock", "base-vault-agent"])
 def test_vault_backup_become(ssh_service, tmp_path, case):
     route, public, _ = ssh_service
@@ -284,8 +318,11 @@ def test_vault_backup_become(ssh_service, tmp_path, case):
     # Exercise the real backup selection, Vault, preflight and guarded Ansible
     # transport with an existing disposable role instead of application writes.
     role = checkout / "playbooks/roles/sp_ops_backup/tasks/main.yml"
-    write(role, yaml.safe_dump([{"name": "Exercise the approved become path", "ansible.builtin.command": {
-        "argv": [str(tmp_path / "apt-get"), "--assume-yes", "a", "b", "c", "d", "acl"]}}]))
+    write(role, yaml.safe_dump([
+        {"name": "Verify selected backup operation", "ansible.builtin.assert": {
+            "that": "sp_ops_selected_capability == 'backup_create'"}},
+        {"name": "Exercise the approved become path", "ansible.builtin.command": {
+            "argv": [str(tmp_path / "apt-get"), "--assume-yes", "a", "b", "c", "d", "acl"]}}]))
     env = {**playbook_env(tmp_path, external, "node-01"), "CREDENTIALS_DIRECTORY": str(credentials)}
     if case == "base-vault-agent":
         env["SSH_AUTH_SOCK"] = str(tmp_path / "missing-agent")
@@ -364,3 +401,103 @@ def test_guarded_copy_and_template(ssh_service, tmp_path, case):
     assert rendered.read_text() == "value=42\n"
     assert destination.stat().st_mode & 0o777 == rendered.stat().st_mode & 0o777 == 0o600
     assert (tmp_path / "transferred").is_file()
+
+
+@pytest.mark.parametrize(("case", "scenario"), [
+    ("base-root", "full"), ("base-apply", "subset"), ("base-plan-reject", "reject"),
+    ("base-apply", "partial-failure"), ("base-interactive", "interactive"),
+])
+def test_baseline_native_orchestration(ssh_service, tmp_path, case, scenario):
+    route, public, _ = ssh_service
+    external = tmp_path / "external"
+    inventory = synthetic_installation(external, hosts={"node-01": {
+        "ansible_host": "127.0.0.1", "ansible_port": route.port, "ansible_user": route.user}})
+    selected = ["base", "git", "time_sync", "dns_caching", "security_updates", "logging", "firewall", "docker"]
+    if scenario in {"subset", "partial-failure", "interactive"}:
+        selected = ["base", "git", "logging"]
+    # Application and backup capabilities do not participate, even when enabled.
+    enable(inventory, {**dict.fromkeys(reversed(selected), True), "application_deploy": True,
+                       "backup_restore": True})
+    with (inventory / "group_vars/all.yml").open("a") as config:
+        config.write("sp_ops_firewall_allow_ssh_from_anywhere: true\n"
+                     "sp_ops_ntp_policy: explicit\nsp_ops_ntp_pools: [time.example.test]\n"
+                     "sp_ops_journal_max_use_mb: 384\n")
+    (inventory.parent / "ssh").mkdir(mode=0o700)
+    write(inventory.parent / "ssh/known_hosts", f"[127.0.0.1]:{route.port} {public}")
+    checkout = role_fixture(tmp_path, route.port, case)
+    # Reuse the guarded disposable Ansible connection and actual base role.
+    # The other roles touch only synthetic files, never system paths.
+    for capability in selected[1:]:
+        destination = tmp_path / capability
+        tasks = [{"name": f"Fixture {capability}", "ansible.builtin.file": {
+            "path": str(destination), "state": "touch", "mode": "0600",
+            "access_time": "preserve", "modification_time": "preserve"}}]
+        if scenario == "partial-failure" and capability == "git":
+            tasks = [{"name": "Reject fixture Git", "ansible.builtin.fail": {"msg": "fixture guard"}}]
+        if capability == "time_sync":
+            tasks.insert(0, {"name": "Verify baseline time action", "ansible.builtin.assert": {
+                "that": ["sp_ops_time_action == 'verify'", "sp_ops_ntp_policy == 'explicit'",
+                         "sp_ops_ntp_pools == ['time.example.test']"]}})
+        if capability in {"dns_caching", "logging", "docker"}:
+            expected = {
+                "dns_caching": ["sp_ops_dns_stale_retention_seconds == 0"],
+                "logging": ["sp_ops_journal_max_use_mb == 384"],
+                "docker": ["sp_ops_docker_log_max_size_mb == 20", "sp_ops_docker_log_max_files == 5"],
+            }
+            tasks.insert(0, {"name": "Verify effective role defaults and overrides", "ansible.builtin.assert": {
+                "that": expected[capability]}})
+        if capability == "firewall":
+            tasks.append({"name": "Simulate firewall preview state", "ansible.builtin.set_fact": {
+                "sp_ops_firewall_package": {"stdout": "installed"},
+                "sp_ops_firewall_status": {"stdout": "Status: {{ 'inactive' if ansible_check_mode else 'active' }}"},
+                "sp_ops_firewall_rules": {"changed": False}}})
+        write(checkout / f"playbooks/roles/sp_ops_{capability}/tasks/main.yml", yaml.safe_dump(tasks))
+    original = {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()}
+    env = playbook_env(tmp_path, external, "node-01")
+
+    def run(*options):
+        result = subprocess.run(MAKE + ["CAPABILITIES=baseline", *options], cwd=checkout,
+                                env=env, text=True, capture_output=True, timeout=90)
+        return result.returncode, result.stdout + result.stderr
+
+    def outcome(output):
+        report = output.split("TASK [Report baseline outcome]", 1)[1]
+        return json.JSONDecoder().raw_decode(report[report.index('"msg": ') + len('"msg": '):])[0]
+
+    if scenario in {"reject", "partial-failure"}:
+        status, output = run()
+        assert status != 0, output
+        failed = "base" if scenario == "reject" else "git"
+        assert f"Baseline stopped at {failed}" in output, output
+        summary = outcome(output)
+        assert summary["failed"] == [failed]
+        assert summary["completed"] == ([] if failed == "base" else ["base"])
+        assert summary["blocked"] == selected[selected.index(failed) + 1:]
+        assert "Fixture logging" not in output and not (tmp_path / "logging").exists()
+        assert (tmp_path / "installed").exists() == (failed == "git")
+    elif scenario == "interactive":
+        status, output = run_with_become_prompt(checkout, MAKE + ["CAPABILITIES=baseline", "ASK_BECOME_PASS=1"], env)
+        assert status == 0 and FIXTURE_REPLY not in output, output
+        assert (tmp_path / "installed").is_file() and (tmp_path / "logging").is_file()
+        assert outcome(output)["completed"] == selected
+    else:
+        status, output = run("CHECK=1")
+        assert status == 0, output
+        assert not (tmp_path / "installed").exists()
+        assert not any((tmp_path / capability).exists() for capability in selected[1:])
+        if "docker" in selected:
+            assert "Docker preview is blocked" in output and "Fixture docker" not in output, output
+            assert outcome(output)["blocked"] == ["docker"]
+        status, output = run()
+        assert status == 0 and (tmp_path / "installed").is_file(), output
+        assert all((tmp_path / capability).is_file() for capability in selected[1:])
+        positions = [output.index(f"{capability}: starting") for capability in selected]
+        assert positions == sorted(positions)
+        summary = outcome(output)
+        assert summary["failed"] == summary["blocked"] == []
+        assert summary["completed"] == selected
+        assert set(summary["skipped"]) == {"base", "git", "time_sync", "dns_caching", "security_updates", "logging", "firewall", "docker"} - set(selected)
+        status, output = run()
+        assert status == 0 and "changed=0" in output and "changed=1" not in output, output
+        assert "application_deploy: starting" not in output and "backup_restore: starting" not in output
+    assert {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()} == original

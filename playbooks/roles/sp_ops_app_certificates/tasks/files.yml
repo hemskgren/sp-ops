@@ -1,0 +1,31 @@
+---
+- name: Inspect all destination files before writing any certificates
+  ansible.builtin.stat:
+    path: "{{ sp_ops_application.checkout }}/{{ item.path }}"
+    follow: false
+    checksum_algorithm: sha256
+  loop: "{{ sp_ops_certificate_files }}"
+  register: sp_ops_app_certificates_existing
+  no_log: true
+
+- name: Refuse replacement of different or unsafe certificate material
+  ansible.builtin.assert:
+    that: >-
+      (not sp_ops_app_certificates_require_installed | default(false)
+       and not inspected.stat.exists)
+      or (inspected.stat.isreg | default(false)
+          and inspected.stat.pw_name == sp_ops_application_owner
+          and inspected.stat.checksum == inspected.item.checksum
+          and inspected.stat.mode == inspected.item.mode)
+    fail_msg: >-
+      Review certificate file
+      {{ sp_ops_application.checkout }}/{{ inspected.item.path }}
+      (owner: {{ inspected.stat.pw_name | default('unavailable') }},
+      mode: {{ inspected.stat.mode | default('unavailable') }}). Expected
+      identical approved material owned by {{ sp_ops_application_owner }}
+      with mode {{ inspected.item.mode }}.
+  vars:
+    inspected: "{{ sp_ops_app_certificates_existing.results[item] }}"
+  loop: "{{ range(sp_ops_app_certificates_existing.results | length) | list }}"
+  loop_control:
+    label: "{{ inspected.item.path }}"

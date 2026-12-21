@@ -7,8 +7,8 @@ and a project-local Python environment managed by uv.
 **Current scope — local configuration and SSH trust validation, read-only
 host preflight, and opt-in base, time, host DNS caching, security updates
 host logging, firewall and Docker provisioning.**
-Ubuntu 26.04.1 LTS amd64 is the initial managed platform. Live base
-provisioning and DNS caching qualification remain pending.
+Ubuntu 26.04.1 LTS amd64 is the initial managed platform. Base provisioning
+and normal host DNS caching have been verified on lab installations.
 
 ## Try the local checks
 

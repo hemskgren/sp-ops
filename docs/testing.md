@@ -11,8 +11,7 @@
 | `validate-ssh` | `SP_OPS_VALIDATE_SSH=1 sh playbooks/validate-local.sh` with the native selection variables | Local SSH pin and client policy validation |
 | `preflight` | `SP_OPS_PREFLIGHT=1 sh playbooks/validate-local.sh` with the native selection variables | Read-only inspection of one approved host |
 | `preflight-interactive` | Append `--ask-become-pass` to the native preflight command in a terminal | Read-only inspection with an Ansible sudo password prompt |
-| `provision` | `sh playbooks/validate-local.sh provision` with explicit selection variables | Guarded base role. Use `CHECK=1` or native `--check` for preview. |
-| `qualify-dns` | `sh playbooks/validate-local.sh qualify-dns --ask-become-pass` with explicit selection variables | Isolated systemd-resolved DNS qualification on one approved host. |
+| `provision` | `sh playbooks/validate-local.sh provision` with explicit selection variables | Guarded individual role or enabled host baseline. Use `CHECK=1` or native `--check` for preview. |
 
 Run the two lint commands from the checkout with the project tools on PATH.
 
@@ -47,6 +46,20 @@ substitute a package backend in the temporary checkout. They verify check
 mode, a single install, an unchanged repeat, and zero package writes when
 scope, preflight, destination or the package plan is rejected. They make no
 changes to the controller package database or to an operational host.
+
+## Scope of component verification
+
+Exercise SP-OPS policy rendering, configuration validation, execution guards,
+and recovery paths in local regression tests. Use native component configuration
+checks and operational verification for the behavior of Linux services and
+Ansible modules. For DNS this means effective cache configuration, active
+service, application name resolution, observable cache hits and an unchanged
+repeat provisioning run on an approved host. Local DNS tests retain policy and
+resolver-path validation and failure-driven rollback; they do not simulate DNS
+TTL or upstream cache behavior. Other host capabilities follow the same
+principle. A simulated package transaction, forwarding rule or Chrony
+migration test checks SP-OPS decisions and rollback; live component behavior
+requires separate approved operational evidence.
 
 ## Local qualification results
 
