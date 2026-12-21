@@ -16,3 +16,8 @@ intent. Report missing prerequisites and reject the request as a whole. Keep
 read-only validation, preflight and verification independently callable.
 Reserve additional acknowledgement for disruptive actions. Support never
 obliges an installation to enable a feature.
+
+The `baseline` selection expands to the explicitly enabled host capabilities
+in the reviewed role order. Application and backup operations still require
+individual selection. The baseline does not implicitly opt into disabled
+capabilities or approve disruptive one-time migrations.

@@ -17,6 +17,10 @@
         provision: true
       register: sp_ops_plan
 
+    - name: Show the authenticated provisioning target
+      ansible.builtin.debug:
+        var: sp_ops_plan.target_summary
+
     - name: Show the provisioning scope
       ansible.builtin.debug:
         var: sp_ops_plan.selection
@@ -28,8 +32,10 @@
         ansible_become: >-
           {{ 'sudo_transport' in sp_ops_plan.selection.preflight.ssh }}
         ansible_become_password: "{{ sp_ops_vault.password | default(omit) }}"
-        sp_ops_selected_capability: >-
-          {{ sp_ops_plan.selection.capabilities[0] }}
+        sp_ops_selected_capabilities: "{{ sp_ops_plan.selection.capabilities }}"
+        sp_ops_baseline: "{{ sp_ops_plan.selection.baseline | default(false) }}"
+        sp_ops_baseline_skipped: >-
+          {{ sp_ops_plan.selection.skipped_capabilities | default([]) }}
         sp_ops_ntp_servers: >-
           {{ sp_ops_plan.selection.ntp_servers | default([]) }}
         sp_ops_ntp_pools: >-
@@ -39,9 +45,10 @@
         sp_ops_time_action: >-
           {{ sp_ops_plan.selection.time_action | default('verify') }}
         sp_ops_dns_stale_retention_seconds: >-
-          {{ sp_ops_plan.selection.dns_stale_retention_seconds | default(0) }}
+          {{ sp_ops_plan.selection.dns_stale_retention_seconds
+             | default(omit) }}
         sp_ops_journal_max_use_mb: >-
-          {{ sp_ops_plan.selection.journal_max_use_mb | default(256) }}
+          {{ sp_ops_plan.selection.journal_max_use_mb | default(omit) }}
         sp_ops_management_ssh_port: >-
           {{ sp_ops_plan.selection.management_ssh_port | default(22) }}
         sp_ops_firewall_allow_ssh_from_anywhere: >-
@@ -50,9 +57,9 @@
         sp_ops_firewall_application_rules: >-
           {{ sp_ops_plan.selection.firewall_application_rules }}
         sp_ops_docker_log_max_size_mb: >-
-          {{ sp_ops_plan.selection.docker_log_max_size_mb | default(20) }}
+          {{ sp_ops_plan.selection.docker_log_max_size_mb | default(omit) }}
         sp_ops_docker_log_max_files: >-
-          {{ sp_ops_plan.selection.docker_log_max_files | default(5) }}
+          {{ sp_ops_plan.selection.docker_log_max_files | default(omit) }}
         sp_ops_application: >-
           {{ sp_ops_plan.selection.application | default({}) }}
         sp_ops_application_owner: >-
@@ -83,70 +90,34 @@
     ansible_become_exe: /usr/bin/sudo
     ansible_python_interpreter: /usr/bin/python3
   tasks:
-    - name: Run the selected base role
-      ansible.builtin.include_role:
-        name: sp_ops_base
-      when: sp_ops_selected_capability == 'base'
+    - name: Initialize provisioning progress
+      ansible.builtin.set_fact:
+        sp_ops_completed_capabilities: []
+        sp_ops_failed_capabilities: []
 
-    - name: Install the selected Ubuntu Git prerequisite
-      ansible.builtin.include_role:
-        name: sp_ops_git
-      when: sp_ops_selected_capability == 'git'
+    - name: Run approved capabilities in order
+      ansible.builtin.include_tasks: tasks/provision-capability.yml
+      loop: "{{ sp_ops_selected_capabilities }}"
+      loop_control:
+        loop_var: sp_ops_selected_capability
 
-    - name: Run the selected time synchronization role
-      ansible.builtin.include_role:
-        name: sp_ops_time_sync
-      when: sp_ops_selected_capability == 'time_sync'
+    - name: Report baseline outcome
+      ansible.builtin.debug:
+        msg:
+          mode: "{{ 'check' if ansible_check_mode else 'apply' }}"
+          completed: "{{ sp_ops_completed_capabilities }}"
+          skipped: "{{ sp_ops_baseline_skipped }}"
+          failed: "{{ sp_ops_failed_capabilities }}"
+          blocked: >-
+            {{ sp_ops_selected_capabilities
+               | reject('in', sp_ops_completed_capabilities
+                              + sp_ops_failed_capabilities) | list }}
+      when: sp_ops_baseline
 
-    - name: Run the selected DNS caching role
-      ansible.builtin.include_role:
-        name: sp_ops_dns_caching
-      when: sp_ops_selected_capability == 'dns_caching'
-
-    - name: Run the selected security updates role
-      ansible.builtin.include_role:
-        name: sp_ops_security_updates
-      when: sp_ops_selected_capability == 'security_updates'
-
-    - name: Run the selected host logging role
-      ansible.builtin.include_role:
-        name: sp_ops_logging
-      when: sp_ops_selected_capability == 'logging'
-
-    - name: Run the selected firewall role
-      ansible.builtin.include_role:
-        name: sp_ops_firewall
-      when: sp_ops_selected_capability == 'firewall'
-
-    - name: Run the selected Docker role
-      ansible.builtin.include_role:
-        name: sp_ops_docker
-      when: sp_ops_selected_capability == 'docker'
-
-    - name: Select the application source revision
-      ansible.builtin.include_role:
-        name: sp_ops_app_checkout
-      when: sp_ops_selected_capability == 'application_checkout'
-
-    - name: Install the validated serving certificates
-      ansible.builtin.include_role:
-        name: sp_ops_app_certificates
-      when: sp_ops_selected_capability == 'application_certificates'
-
-    - name: Initialize application configuration
-      ansible.builtin.include_role:
-        name: sp_ops_app_deploy
-        tasks_from: initialize.yml
-      when: sp_ops_selected_capability == 'application_initialize'
-
-    - name: Run the approved application deployment
-      ansible.builtin.include_role:
-        name: sp_ops_app_deploy
-      when: sp_ops_selected_capability == 'application_deploy'
-
-    - name: Run the selected application backup operation
-      ansible.builtin.include_role:
-        name: sp_ops_backup
-      when: >-
-        sp_ops_selected_capability in
-        ['backup_create', 'backup_store', 'backup_restore']
+    - name: Return failure if a selected capability failed
+      ansible.builtin.fail:
+        msg: >-
+          {{ 'Baseline' if sp_ops_baseline else 'Provisioning' }} stopped at
+          {{ sp_ops_failed_capabilities | join(', ') }}.
+          Review the preceding role error before retrying.
+      when: sp_ops_failed_capabilities | length > 0

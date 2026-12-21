@@ -12,7 +12,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import uuid
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -47,6 +46,8 @@ CAPABILITIES = {
     "backup_store": True,
     "backup_restore": True,
 }
+HOST_BASELINE = ("base", "git", "time_sync", "dns_caching", "security_updates",
+                 "logging", "firewall", "docker")
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
     "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_policy",
@@ -268,7 +269,11 @@ def validate_policy(values, environment, installation, requested):
     require(isinstance(enabled, dict) and not enabled.keys() - CAPABILITIES.keys(),
             "Invalid sp_ops_capabilities. Use documented capability names.")
     require(all(type(state) is bool for state in enabled.values()), "Capability states must be YAML booleans.")
-    selected = [item.strip() for item in requested.split(",")] if requested else []
+    if requested.strip() == "baseline":
+        selected = [name for name in HOST_BASELINE if enabled.get(name, False)]
+        require(selected, "No host baseline capabilities are enabled in this installation.")
+    else:
+        selected = [item.strip() for item in requested.split(",")] if requested else []
     require(len(selected) == len(set(selected)) and all(item in CAPABILITIES for item in selected),
             "Unknown, blank or duplicate capability selection. Use a comma-separated list of documented names.")
     for name in selected:
@@ -280,12 +285,12 @@ def validate_policy(values, environment, installation, requested):
     if {"backup_create", "backup_restore"} & set(selected):
         require(enabled.get("docker") and enabled.get("firewall"),
                 "Enable and independently apply Docker and firewall before application backup or restore.")
-    if "dns_caching" in selected:
-        retention = values.get("sp_ops_dns_stale_retention_seconds", 0)
+    if "dns_caching" in selected and "sp_ops_dns_stale_retention_seconds" in values:
+        retention = values["sp_ops_dns_stale_retention_seconds"]
         require(type(retention) is int and 0 <= retention <= 3600,
                 "sp_ops_dns_stale_retention_seconds must be an integer from 0 through 3600.")
-    if "logging" in selected:
-        journal_limit = values.get("sp_ops_journal_max_use_mb", 256)
+    if "logging" in selected and "sp_ops_journal_max_use_mb" in values:
+        journal_limit = values["sp_ops_journal_max_use_mb"]
         require(type(journal_limit) is int and 1 <= journal_limit <= 2**43 - 1,
                 "sp_ops_journal_max_use_mb must be a positive integer in MiB within systemd's byte range.")
     if "docker" in selected:
@@ -310,9 +315,10 @@ def validate_policy(values, environment, installation, requested):
         require(source == str(network) and network.prefixlen > 0,
                 "Application ingress requires canonical, restricted source IPv4 CIDRs.")
     if "docker" in selected:
-        for key, default in (("sp_ops_docker_log_max_size_mb", 20),
-                             ("sp_ops_docker_log_max_files", 5)):
-            limit = values.get(key, default)
+        for key in ("sp_ops_docker_log_max_size_mb", "sp_ops_docker_log_max_files"):
+            if key not in values:
+                continue
+            limit = values[key]
             require(type(limit) is int and 1 <= limit <= 2**31 - 1,
                     f"{key} must be a positive integer.")
     ntp_policy = values.get("sp_ops_ntp_policy", "preserve")
@@ -338,7 +344,7 @@ def validate_policy(values, environment, installation, requested):
             except ValueError:
                 continue
             require(not local_or_unsafe(address, set()), "Unsafe NTP server address.")
-    return [name for name, state in enabled.items() if state]
+    return [name for name, state in enabled.items() if state], selected
 
 
 def snapshot_inventory(source, snapshot, environment, installation, requested):
@@ -375,10 +381,10 @@ def snapshot_inventory(source, snapshot, environment, installation, requested):
             identity = folder == "group_vars" and item.stem == "all"
             check_connection(values, f"{folder}/{item.stem}", identity=identity)
             if identity:
-                enabled = validate_policy(values, environment, installation, requested)
+                enabled, selected = validate_policy(values, environment, installation, requested)
             (snapshot / folder / item.name).write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
     require(enabled is not None, "Missing group_vars/all.yml. Declare the schema and installation identity there.")
-    return hosts, enabled
+    return hosts, enabled, selected
 
 
 def local_command(command, message, **kwargs):
@@ -556,8 +562,10 @@ def application_deployment(application, install, snapshot, addresses, initialize
     require("initialize" in result_files[0] or "source" in result_files[0],
             "The primary configuration requires an existing initializer or a private initial file.")
     commands = deployment["commands"]
-    require(isinstance(commands, dict) and set(commands) == {"check", "preview", "apply", "status"},
-            "Declare the application's existing check, preview, apply and status commands.")
+    required_commands = {"check", "apply", "status"}
+    require(isinstance(commands, dict) and required_commands <= commands.keys()
+            and commands.keys() <= required_commands | {"preview"},
+            "Declare check, apply and status commands, with a separate preview if required.")
     for argv in commands.values():
         application_command(argv, application["instance"])
     executable = commands["apply"][0]
@@ -565,7 +573,7 @@ def application_deployment(application, install, snapshot, addresses, initialize
     apply = commands["apply"]
     require(apply[:5] == prefix + ["up", "-d", "--build"]
             and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", service) for service in apply[5:])
-            and commands["preview"] == prefix + ["--dry-run"] + apply[2:]
+            and ("preview" not in commands or commands["preview"] == prefix + ["--dry-run"] + apply[2:])
             and commands["check"] == prefix + ["check"]
             and commands["status"] == prefix + ["ps"],
             "Use the same approved deployment wrapper and instance for check, dry-run up, up -d --build and ps. "
@@ -982,7 +990,7 @@ def ssh_evidence(trace, fingerprints):
 
 def probe_findings(output):
     fields = {
-        "os", "version", "architecture", "python", "administration", "cpu", "memory_kib",
+        "hostname", "os", "version", "architecture", "python", "administration", "cpu", "memory_kib",
         "root_available_kib", "default_route", "default_route_v6", "dns", "resolver_config", "utc", "clock_synchronized",
         "openssh-server", "docker.io", "docker-ce", "podman", "ufw", "firewalld",
         "docker-active", "podman-active", "ufw-active", "firewalld-active", "complete",
@@ -1112,10 +1120,9 @@ def run_preflight(loader, snapshot, host, route, destination, pins, *, become_pa
 def provision_snapshot():
     directory = os.environ.get("SP_OPS_RUN_DIR")
     require(
-        os.environ.get("SP_OPS_OPERATION") in {"provision", "qualify_dns"}
+        os.environ.get("SP_OPS_OPERATION") == "provision"
         and directory,
-        "Provisioning requires the SP-OPS launcher. Use make provision or "
-        "make qualify-dns.",
+        "Provisioning requires the SP-OPS launcher. Use make provision.",
     )
     return read_directory(Path(directory)) / "provision"
 
@@ -1166,13 +1173,6 @@ class ActionModule(ActionBase):
                     self._loader, install, os.environ.get("SP_OPS_TARGET", "")))
                 return result
             provision = args.get("provision", False)
-            dns_qualification = args.get("dns_qualification", False)
-            require(type(dns_qualification) is bool,
-                    "dns_qualification must be a YAML boolean.")
-            require(not dns_qualification or provision,
-                    "DNS qualification requires the guarded provisioning path.")
-            require(not dns_qualification or not self._task.check_mode,
-                    "DNS qualification does not support check mode.")
             environment = args.get("environment", os.environ.get("SP_OPS_ENV", ""))
             installation = args.get("installation", os.environ.get("SP_OPS_INSTALLATION", ""))
             requested = args.get("capabilities", os.environ.get("SP_OPS_CAPABILITIES", ""))
@@ -1182,8 +1182,8 @@ class ActionModule(ActionBase):
                         "Provisioning requires explicit ENV, INSTALLATION, TARGET and CAPABILITIES.")
                 time_action = os.environ.get("SP_OPS_TIME_ACTION", "")
                 require(not time_action or (requested.strip() == "time_sync"
-                                            and time_action in {"stage", "activate", "verify"}),
-                        "TIME_ACTION accepts stage, activate or verify with CAPABILITIES=time_sync.")
+                                            and time_action in {"stage", "activate", "verify", "migrate"}),
+                        "TIME_ACTION accepts stage, activate, verify or migrate with CAPABILITIES=time_sync.")
                 approved_snapshot = provision_snapshot()
             install, environment, installation = external_installation(
                 environment, installation,
@@ -1198,7 +1198,7 @@ class ActionModule(ActionBase):
             report = None
             with tempfile.TemporaryDirectory(prefix="sp-ops-inventory-") as directory:
                 snapshot = Path(directory)
-                declared, enabled = snapshot_inventory(
+                declared, enabled, capabilities = snapshot_inventory(
                     read_directory(install / "inventory"), snapshot,
                     environment, installation, requested,
                 )
@@ -1212,7 +1212,8 @@ class ActionModule(ActionBase):
                 certificate_files = None
                 deployment = None
                 backup = None
-                selected = set(item.strip() for item in requested.split(","))
+                baseline_requested = requested.strip() == "baseline"
+                selected = set(capabilities)
                 require(not os.environ.get("SP_OPS_BACKUP_ID") or selected & BACKUP_CAPABILITIES,
                         "BACKUP_ID is only used for backup operations.")
                 if selected & APPLICATION_CAPABILITIES:
@@ -1237,23 +1238,14 @@ class ActionModule(ActionBase):
                 if provision or preflight == "1":
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
-                        capability = requested.strip()
-                        require(capability in CAPABILITIES and CAPABILITIES[capability],
-                                "Select one available capability.")
-                        if dns_qualification:
-                            require(capability == "dns_caching",
-                                    "DNS qualification requires CAPABILITIES=dns_caching.")
-                            require(
-                                hosts[target].get(
-                                    "sp_ops_dns_stale_retention_seconds", 0
-                                ) == 0,
-                                "DNS qualification requires persistent stale retention to be zero.",
-                            )
-                        if capability == "time_sync":
+                        require(baseline_requested or len(capabilities) == 1,
+                                "Select one available capability or baseline.")
+                        if "time_sync" in capabilities:
                             ntp_policy = hosts[target].get("sp_ops_ntp_policy", "preserve")
-                            time_action = time_action or ("stage" if ntp_policy == "explicit" else "verify")
+                            time_action = time_action or ("stage" if ntp_policy == "explicit"
+                                                          and not baseline_requested else "verify")
                             require(time_action == "verify" or ntp_policy == "explicit",
-                                    "Only explicit NTP policy supports stage or activate. Use TIME_ACTION=verify.")
+                                    "Only explicit NTP policy supports stage, activate or migrate. Use TIME_ACTION=verify.")
                     baseline = snapshot / "baseline"
                     baseline.write_bytes(SSH_BASELINE.read_bytes())
                     trust = validate_ssh_trust(install, snapshot, destinations, effective, baseline)
@@ -1294,94 +1286,98 @@ class ActionModule(ActionBase):
             if application is not None:
                 result["selection"]["application"] = {key: value for key, value in application.items()
                                                         if key != "deployment"}
+            if baseline_requested:
+                result["selection"].update(
+                    baseline=True, capabilities=capabilities,
+                    skipped_capabilities=[name for name in HOST_BASELINE if name not in selected],
+                )
             if provision:
                 result["selection"].update(
-                    capabilities=[capability], mode="check" if self._task.check_mode else "apply",
+                    capabilities=capabilities, mode="check" if self._task.check_mode else "apply",
                     management_ssh_port=destinations[0]["port"],
                     firewall_allow_ssh_from_anywhere=hosts[target].get("sp_ops_firewall_allow_ssh_from_anywhere", False),
                     firewall_application_rules=firewall_application_rules(hosts[target]),
                 )
-                if capability == "base":
-                    result["selection"]["intended_change"] = (
-                        "Install the acl package if it is missing, using existing APT metadata."
-                    )
-                elif capability == "git":
-                    result["selection"]["intended_change"] = (
-                        "Install Ubuntu Git and required approved dependencies if missing."
-                    )
-                elif capability == "time_sync":
-                    intent = {
-                        "stage": "Stage approved Chrony sources without reloading.",
-                        "activate": "Activate staged sources on an isolated, synchronized Chrony daemon.",
-                        "verify": "Verify effective synchronization and measured offset.",
-                    }
-                    result["selection"].update(
-                        intended_change=intent[time_action],
-                        ntp_policy=ntp_policy,
-                        ntp_servers=hosts[target].get("sp_ops_ntp_servers", []),
-                        ntp_pools=hosts[target].get("sp_ops_ntp_pools", []),
-                        time_action=time_action,
-                    )
-                elif capability == "firewall":
-                    result["selection"].update(
-                        intended_change="Configure dual-stack UFW host and Docker ingress protection.",
-                    )
-                elif capability == "docker":
-                    result["selection"].update(
-                        intended_change="Install approved Docker packages and configure local-only administration.",
-                        docker_log_max_size_mb=hosts[target].get("sp_ops_docker_log_max_size_mb", 20),
-                        docker_log_max_files=hosts[target].get("sp_ops_docker_log_max_files", 5),
-                    )
-                elif capability in APPLICATION_CAPABILITIES:
-                    result["selection"].update(
-                        intended_change={
-                            "application_checkout": "Select the approved application revision.",
-                            "application_certificates": "Install the validated serving certificate files.",
-                            "application_initialize": "Initialize missing application settings without replacing credentials.",
-                            "application_deploy": "Run the approved application deployment commands and health checks.",
-                        }[capability],
-                        application_owner=effective[target].user,
-                    )
-                    if deployment is not None:
-                        result["deployment"] = deployment
-                    if certificate_files is not None:
-                        result["certificate_files"] = certificate_files
-                        result["certificate_directories"] = sorted({str(parent)
-                            for item in certificate_files for parent in Path(item["path"]).parents
-                            if str(parent) != "."}, key=lambda path: (path.count("/"), path))
-                        result["certificate_trust"] = certificate_files[0]["path"]
-                elif capability in BACKUP_CAPABILITIES:
-                    result["selection"].update(backup=backup, application_owner=effective[target].user,
-                        intended_change={
-                            "backup_create": "Stop the approved application writers, capture consistent state, and resume them.",
-                            "backup_store": "Verify and transfer the selected backup to private controller storage.",
-                            "backup_restore": "Replace selected database and broker state in the deployed, stopped application without starting services.",
-                        }[capability])
-                elif capability == "security_updates":
-                    result["selection"]["intended_change"] = (
-                        "Configure daily unattended security updates without automatic reboot."
-                    )
-                elif capability == "logging":
-                    result["selection"].update(
-                        intended_change="Configure bounded persistent systemd journal storage.",
-                        journal_max_use_mb=hosts[target].get("sp_ops_journal_max_use_mb", 256),
-                    )
-                elif capability == "dns_caching":
-                    result["selection"].update(
-                        intended_change=(
-                            "Configure the existing systemd-resolved cache and retain "
-                            "existing upstream, per-link and split-DNS settings."
-                        ),
-                        dns_stale_retention_seconds=hosts[target].get(
-                            "sp_ops_dns_stale_retention_seconds", 0
-                        ),
-                    )
-                    if dns_qualification:
+                intentions = {
+                    "base": "Install the acl package if it is missing, using existing APT metadata.",
+                    "git": "Install Ubuntu Git and required approved dependencies if missing.",
+                    "firewall": "Configure dual-stack UFW host and Docker ingress protection.",
+                    "docker": "Install approved Docker packages and configure local-only administration.",
+                    "security_updates": "Configure daily unattended security updates without automatic reboot.",
+                    "logging": "Configure bounded persistent systemd journal storage.",
+                    "dns_caching": "Configure the existing systemd-resolved cache and retain "
+                                   "existing upstream, per-link and split-DNS settings.",
+                }
+                for capability in capabilities:
+                    if capability in intentions:
+                        result["selection"]["intended_change"] = intentions[capability]
+                    if capability == "time_sync":
+                        intent = {
+                            "stage": "Stage approved Chrony sources without reloading.",
+                            "activate": "Activate staged sources on an isolated, synchronized Chrony daemon.",
+                            "verify": "Verify effective synchronization and measured offset.",
+                            "migrate": "Warm approved sources, migrate Chrony with no-step restart and rollback.",
+                        }
                         result["selection"].update(
-                            dns_qualification=True,
-                            dns_qualification_id=uuid.uuid4().hex[:8],
+                            intended_change=intent[time_action],
+                            ntp_policy=ntp_policy,
+                            ntp_servers=hosts[target].get("sp_ops_ntp_servers", []),
+                            ntp_pools=hosts[target].get("sp_ops_ntp_pools", []),
+                            time_action=time_action,
                         )
+                    elif capability in APPLICATION_CAPABILITIES:
+                        result["selection"].update(
+                            intended_change={
+                                "application_checkout": "Select the approved application revision.",
+                                "application_certificates": "Install the validated serving certificate files.",
+                                "application_initialize": "Initialize missing application settings without replacing credentials.",
+                                "application_deploy": "Run the approved application deployment commands and health checks.",
+                            }[capability],
+                            application_owner=effective[target].user,
+                        )
+                        if deployment is not None:
+                            result["deployment"] = deployment
+                        if certificate_files is not None:
+                            result["certificate_files"] = certificate_files
+                            result["certificate_directories"] = sorted({str(parent)
+                                for item in certificate_files for parent in Path(item["path"]).parents
+                                if str(parent) != "."}, key=lambda path: (path.count("/"), path))
+                            result["certificate_trust"] = certificate_files[0]["path"]
+                    elif capability in BACKUP_CAPABILITIES:
+                        result["selection"].update(backup=backup, application_owner=effective[target].user,
+                            intended_change={
+                                "backup_create": "Stop the approved application writers, capture consistent state, and resume them.",
+                                "backup_store": "Verify and transfer the selected backup to private controller storage.",
+                                "backup_restore": "Replace selected database and broker state in the deployed, stopped application without starting services.",
+                            }[capability])
+                    intentions[capability] = result["selection"]["intended_change"]
+                for capability, keys in (
+                    ("dns_caching", ("dns_stale_retention_seconds",)),
+                    ("logging", ("journal_max_use_mb",)),
+                    ("docker", ("docker_log_max_size_mb", "docker_log_max_files")),
+                ):
+                    if capability in selected:
+                        for key in keys:
+                            if f"sp_ops_{key}" in hosts[target]:
+                                result["selection"][key] = hosts[target][f"sp_ops_{key}"]
+                if baseline_requested:
+                    result["selection"].pop("intended_change")
+                    result["selection"]["intended_changes"] = {
+                        capability: intentions[capability] for capability in capabilities
+                    }
             if report is not None:
+                route = effective[target]
+                result["target_summary"] = {
+                    "environment": environment,
+                    "installation": installation,
+                    "inventory_alias": target,
+                    "configured_ssh_destination": route.input_host,
+                    "effective_ssh_destination": route.destination,
+                    "connected_address": destinations[0]["addresses"][0],
+                    "ssh_user": route.user,
+                    "ssh_port": route.port,
+                    "remote_hostname": report["host"].get("hostname", "unavailable"),
+                }
                 result["selection"]["preflight"] = report
                 if report["prerequisite_errors"]:
                     result.update(failed=True, msg="One or more mandatory preflight prerequisites are missing.")

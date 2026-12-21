@@ -1,0 +1,143 @@
+---
+- name: Verify the inspected running Chrony service before migration
+  ansible.builtin.include_tasks: daemon.yml
+
+- name: Inspect active source files before migration
+  ansible.builtin.include_tasks: source-files.yml
+
+- name: Inspect native Chrony version
+  ansible.builtin.command:
+    argv: [/usr/sbin/chronyd, -v]
+  changed_when: false
+  check_mode: false
+  register: sp_ops_time_sync_version
+
+- name: Require the qualified Ubuntu policy and a synchronized clock
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_version.stdout is search('version 4[.]8 ')
+      - sp_ops_time_sync_synchronized
+      - "'NTPSynchronized=yes' in sp_ops_time_sync_clock.stdout_lines"
+      - sp_ops_time_sync_measured_offset | float | abs <= 0.1
+      - not sp_ops_time_sync_approved
+      - sp_ops_time_sync_file.stat.nlink == 1
+      - sp_ops_time_sync_files.files | length > 0
+      - >-
+        sp_ops_time_sync_config.stdout_lines
+        | select('match', '(?i)^sourcedir\\s') | list | sort
+        == ['/etc/chrony/sources.d', '/run/chrony-dhcp']
+        | map('regex_replace', '^', 'sourcedir ') | list | sort
+      - >-
+        sp_ops_time_sync_config.stdout_lines
+        | select('match', '(?i)^makestep\\b') | list == ['makestep 1 3']
+      - >-
+        sp_ops_time_sync_config.stdout_lines
+        | reject('match', '^(sourcedir|makestep|keyfile|driftfile|ntsdumpdir'
+                  ~ '|logdir|maxupdateskew|rtcsync|leapseclist'
+                  ~ '|ntstrustedcerts)( |$)')
+        | list | length == 0
+      - >-
+        sp_ops_time_sync_files.files | map(attribute='path')
+        | map('basename') | intersect(['09-sp-ops-warm.sources',
+                                       '90-sp-ops.sources']) | length == 0
+    fail_msg: >-
+      Migration requires the qualified Ubuntu Chrony 4.8 default source
+      and startup step policy, an existing healthy source and no conflicting
+      managed files. Review unexpected policy or previous recovery first.
+
+- name: Record approved original source names
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_migration_names: >-
+      {{ (sp_ops_ntp_servers + sp_ops_ntp_pools) | map('lower')
+         | map('regex_replace', '[.]$', '') | list }}
+
+- name: Reject approved names already present in the incumbent source set
+  ansible.builtin.assert:
+    that:
+      - >-
+        sp_ops_time_sync_sources.stdout_lines
+        | map('split', ',') | map(attribute=2) | map('lower')
+        | map('regex_replace', '[.]$', '')
+        | intersect(sp_ops_time_sync_migration_names) | length == 0
+    fail_msg: >-
+      An approved source is already configured. Review the existing source
+      policy before attempting migration.
+
+- name: Resolve all approved source names before changing the service
+  ansible.builtin.command:
+    argv: [/usr/bin/getent, ahosts, "{{ item }}"]
+  changed_when: false
+  check_mode: false
+  loop: "{{ sp_ops_ntp_servers + sp_ops_ntp_pools }}"
+
+- name: Select effective directives for isolated and no-step recovery policies
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_isolated_lines: >-
+      {{ sp_ops_time_sync_config.stdout_lines
+         | reject('match', '^(sourcedir|makestep)( |$)') | list
+         + ['sourcedir /etc/chrony/sources.d'] }}
+    sp_ops_time_sync_recovery_lines: >-
+      {{ sp_ops_time_sync_config.stdout_lines
+         | reject('match', '^makestep( |$)') | list }}
+
+- name: Prepare exact multiline configuration and original recovery metadata
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_migration_config: |
+      {% for line in sp_ops_time_sync_isolated_lines %}
+      {{ line }}
+      {% endfor %}
+    sp_ops_time_sync_recovery_config: |
+      {% for line in sp_ops_time_sync_recovery_lines %}
+      {{ line }}
+      {% endfor %}
+    sp_ops_time_sync_incumbent: "{{ sp_ops_time_sync_source }}"
+    sp_ops_time_sync_original_sources: >-
+      {{ sp_ops_time_sync_sources.stdout_lines
+         | map('split', ',') | map(attribute=2) | list }}
+    sp_ops_time_sync_original_main_stat: "{{ sp_ops_time_sync_file.stat }}"
+    sp_ops_time_sync_original_files: "{{ sp_ops_time_sync_files.files }}"
+
+- name: Parse both candidate configurations without writing files
+  ansible.builtin.command:
+    argv: [/usr/sbin/chronyd, -p, -f, /dev/stdin]
+    stdin: "{{ item }}"
+  changed_when: false
+  check_mode: false
+  loop:
+    - "{{ sp_ops_time_sync_migration_config }}"
+    - "{{ sp_ops_time_sync_recovery_config }}"
+  loop_control:
+    label: no-step configuration
+  register: sp_ops_time_sync_parsed
+
+- name: Confirm both parsed policies match the intended no-step directives
+  ansible.builtin.assert:
+    that:
+      - >-
+        sp_ops_time_sync_parsed.results[0].stdout_lines ==
+        sp_ops_time_sync_isolated_lines
+      - >-
+        sp_ops_time_sync_parsed.results[1].stdout_lines ==
+        sp_ops_time_sync_recovery_lines
+      - >-
+        (sp_ops_time_sync_isolated_lines + sp_ops_time_sync_recovery_lines)
+        | select('match', '(?i)^(makestep|initstepslew)\\b')
+        | list | length == 0
+    fail_msg: Parsed Chrony candidate differs from the intended no-step policy.
+
+- name: Inspect static network and resolver state before migration
+  ansible.builtin.include_tasks: migrate-network.yml
+
+- name: Record original network and resolver state
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_network_before: "{{ sp_ops_time_sync_network_state }}"
+
+- name: Report the approved migration transaction
+  ansible.builtin.debug:
+    msg: >-
+      Back up the current Chrony policy, disable automatic stepping, warm the
+      approved sources while retaining the incumbent, then replace only the
+      Chrony source policy and restart once. Verify within 90 seconds with
+      remaining correction at most 100 ms; recover the previous policy on
+      failure. Check mode cannot qualify live warming or restart.
+  changed_when: ansible_check_mode

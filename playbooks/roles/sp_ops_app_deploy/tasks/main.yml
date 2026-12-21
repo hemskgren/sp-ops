@@ -25,15 +25,17 @@
 - name: Show the approved deployment command sequence
   ansible.builtin.debug:
     msg: >-
-      Apply runs the explicitly approved application check, preview, apply
-      and status commands in the selected checkout. Check mode verifies
+      Apply runs the approved check, optional separate preview, apply and
+      status commands in the selected checkout. Check mode verifies
       prerequisites only, since application preview can build images or
       create application metadata. Configuration and certificates are not
       regenerated or replaced by this role.
 
 - name: Run existing application deployment commands in order
   ansible.builtin.include_tasks: command.yml
-  loop: [check, preview, apply, status]
+  loop: >-
+    {{ ['check'] + (['preview'] if 'preview' in
+       sp_ops_application_deployment.commands else []) + ['apply', 'status'] }}
   loop_control:
     loop_var: sp_ops_app_deploy_action
   when: not ansible_check_mode
@@ -51,6 +53,12 @@
     or sp_ops_app_deploy_config_after.stat.mode != item.stat.mode
     or sp_ops_app_deploy_config_after.stat.uid != item.stat.uid
   no_log: true
+  when: not ansible_check_mode
+
+- name: Verify the selected source remains unchanged after application startup
+  ansible.builtin.include_role:
+    name: sp_ops_app_checkout
+    tasks_from: verify.yml
   when: not ansible_check_mode
 
 - name: Verify the serving certificate bundle remains unchanged

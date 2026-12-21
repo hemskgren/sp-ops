@@ -69,9 +69,12 @@
       no_log: true
 
     - name: Verify generated configuration before adding approved settings
-      ansible.builtin.include_tasks: inspect.yml
+      ansible.builtin.include_tasks: settings.yml
       vars:
         sp_ops_app_deploy_require_settings: false
+      when: >-
+        sp_ops_app_deploy_config_files.results
+        | selectattr('stat.exists', 'false') | list | length > 0
 
     - name: Apply missing or explicitly replaceable non-secret settings
       ansible.builtin.lineinfile:
@@ -92,6 +95,6 @@
       no_log: true
 
     - name: Verify the initialized configuration and Hub identity
-      ansible.builtin.include_tasks: inspect.yml
+      ansible.builtin.include_tasks: settings.yml
       vars:
         sp_ops_app_deploy_require_settings: true

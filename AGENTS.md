@@ -33,8 +33,9 @@ changes. Keep all work inside this project unless separately authorized.
 - Obtain operator approval before expanding an approved scope or making
   significant Git workflow or architectural decisions.
 - Prefer practical verification on the existing test host, with the required
-  operational approval. Use focused synthetic tests for safety and failure
-  scenarios. Run focused tests during development and full checks before delivery.
+  operational approval. Test SP-OPS policy, security boundaries and meaningful
+  recovery failures. Use native component checks for Linux and Ansible behavior.
+  Run focused tests during development and full checks before delivery.
 - Make operator commands self-documenting with usage, examples and early
   argument validation.
 - Investigate dependency deprecation warnings. Keep warnings visible and

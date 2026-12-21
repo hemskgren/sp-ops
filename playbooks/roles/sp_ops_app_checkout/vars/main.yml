@@ -4,4 +4,5 @@ sp_ops_app_checkout_git_environment:
   GIT_CONFIG_NOSYSTEM: "1"
   GIT_CONFIG_COUNT: "0"
   GIT_TERMINAL_PROMPT: "0"
+  GIT_OPTIONAL_LOCKS: "0"
   GIT_SSL_NO_VERIFY: "false"

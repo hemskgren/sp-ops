@@ -1,86 +1,6 @@
 ---
-- name: Inspect the persistent Chrony configuration file
-  ansible.builtin.stat:
-    path: /etc/chrony/chrony.conf
-    follow: false
-  register: sp_ops_time_sync_file
-
-- name: Read the running daemon start time and PID
-  ansible.builtin.command:
-    argv: [/usr/bin/systemctl, show, -p, MainPID, -p, ExecMainStartTimestamp,
-           chrony.service]
-  changed_when: false
-  check_mode: false
-  register: sp_ops_time_sync_service
-
-- name: Read the running daemon arguments
-  ansible.builtin.command:
-    argv:
-      - /usr/bin/ps
-      - -p
-      - >-
-        {{ sp_ops_time_sync_service.stdout_lines
-           | select('match', '^MainPID=[1-9][0-9]*$')
-           | first | default('MainPID=0') | regex_replace('^MainPID=', '') }}
-      - -o
-      - args=
-  changed_when: false
-  check_mode: false
-  register: sp_ops_time_sync_args
-
-- name: Inspect the direct child of the packaged Ubuntu Chrony wrapper
-  ansible.builtin.command:
-    argv:
-      - /usr/bin/ps
-      - --ppid
-      - >-
-        {{ sp_ops_time_sync_service.stdout_lines
-           | select('match', '^MainPID=[1-9][0-9]*$')
-           | first | default('MainPID=0') | regex_replace('^MainPID=', '') }}
-      - -o
-      - args=
-  changed_when: false
-  check_mode: false
-  failed_when: sp_ops_time_sync_child.rc not in [0, 1]
-  register: sp_ops_time_sync_child
-  when: >-
-    sp_ops_time_sync_args.stdout ==
-    ('/bin/sh /usr/lib/systemd/scripts/chronyd-starter.sh' ~ ' -n -F 1')
-
-- name: Convert the daemon start time to epoch seconds
-  ansible.builtin.command:
-    argv:
-      - /usr/bin/date
-      - -d
-      - >-
-        {{ sp_ops_time_sync_service.stdout_lines
-           | select('match', '^ExecMainStartTimestamp=')
-           | first | default('ExecMainStartTimestamp=')
-           | regex_replace('^ExecMainStartTimestamp=', '') }}
-      - +%s
-  check_mode: false
-  changed_when: false
-  register: sp_ops_time_sync_started
-
-- name: Require the running daemon to use the unchanged default configuration
-  ansible.builtin.assert:
-    that:
-      - sp_ops_time_sync_file.stat.isreg | default(false)
-      - sp_ops_time_sync_file.stat.uid == 0
-      - not sp_ops_time_sync_file.stat.wgrp
-      - not sp_ops_time_sync_file.stat.woth
-      - >-
-        sp_ops_time_sync_file.stat.ctime
-        < (sp_ops_time_sync_started.stdout | int)
-      - >-
-        sp_ops_time_sync_args.stdout is match(
-        '^(/usr/sbin/)?chronyd( -n| -F [0-9]+| -u [a-z_][a-z0-9_-]*| -R| -r)*$')
-        or (sp_ops_time_sync_args.stdout ==
-        ('/bin/sh /usr/lib/systemd/scripts/chronyd-starter.sh' ~ ' -n -F 1')
-        and sp_ops_time_sync_child.stdout_lines | default([]) ==
-        ['/usr/sbin/chronyd -n -F 1'])
-    fail_msg: >-
-      Cannot prove the running Chrony daemon uses the unchanged default policy.
+- name: Verify the inspected running Chrony service
+  ansible.builtin.include_tasks: daemon.yml
 
 - name: Read the main configuration to detect alternate inputs
   ansible.builtin.slurp:
@@ -105,42 +25,8 @@
       {{ (sp_ops_time_sync_main.content | b64decode).splitlines()
          | map('trim') | list }}
 
-- name: Inspect the isolated source directory
-  ansible.builtin.stat:
-    path: /etc/chrony/sources.d
-    follow: false
-  register: sp_ops_time_sync_directory
-
-- name: Require a root-owned source directory
-  ansible.builtin.assert:
-    that:
-      - sp_ops_time_sync_directory.stat.isdir | default(false)
-      - sp_ops_time_sync_directory.stat.uid == 0
-      - not sp_ops_time_sync_directory.stat.wgrp
-      - not sp_ops_time_sync_directory.stat.woth
-
-- name: Enumerate all active source files
-  ansible.builtin.find:
-    paths: /etc/chrony/sources.d
-    patterns: '*.sources'
-    file_type: any
-    hidden: true
-  register: sp_ops_time_sync_files
-
-- name: Require a complete source file inventory
-  ansible.builtin.assert:
-    that: sp_ops_time_sync_files.skipped_paths | default({}) | length == 0
-
-- name: Reject writable or redirected active source files
-  ansible.builtin.assert:
-    that:
-      - item.isreg
-      - item.uid == 0
-      - item.nlink == 1
-      - item.mode[-2:] is match('^[0145]{2}$')
-  loop: "{{ sp_ops_time_sync_files.files }}"
-  loop_control:
-    label: "{{ item.path }}"
+- name: Inspect active source files
+  ansible.builtin.include_tasks: source-files.yml
 
 - name: Read every active source declaration
   ansible.builtin.slurp:
@@ -177,4 +63,4 @@
       {{ sp_ops_time_sync_declarations.results
          | selectattr('source', 'equalto',
            '/etc/chrony/sources.d/90-sp-ops.sources') | list }}
-  when: sp_ops_time_action == 'verify'
+  when: sp_ops_time_action in ['verify', 'migrate']

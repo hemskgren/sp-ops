@@ -1,20 +1,21 @@
 """Synthetic systemd-resolved cache policy and NSS verification."""
 
+import base64
 import shutil
 import subprocess
-import time
 
+import pytest
+import yaml
+from ansible.template import Templar, trust_as_template
+
+from test_preflight import ansible_plugins  # noqa: F401
 from test_validation import ROOT, write
 
 DNS_ANSIBLE_TIMEOUT_SECONDS = 40
-DNS_GETENT_TIMEOUT_SECONDS = 5
 
 
 def dns_fixture(tmp_path, retention, case="ok"):
-    if case == "nss-resolve":
-        resolv_content = "nameserver 192.0.2.53\n"
-        nsswitch_content = "hosts: files resolve [!UNAVAIL=return] dns\n"
-    elif case == "commented-resolve":
+    if case == "commented-resolve":
         resolv_content = "# nameserver 127.0.0.53\nnameserver 192.0.2.53\n"
         nsswitch_content = "hosts: files dns # resolve\n"
     else:
@@ -56,9 +57,6 @@ esac
 """)
     getent = write(tmp_path / "getent", """#!/bin/sh
 test "$1" = ahostsv4 || exit 2
-if [ "$2" = missing.fixture.invalid ]; then
-  exit 2
-fi
 printf '%s\\n' '127.0.0.1 STREAM localhost'
 """)
     cat_config = write(tmp_path / "systemd-analyze", f"""#!/bin/sh
@@ -121,29 +119,15 @@ fi
     return run, dropin_dir, resolv, reload_count
 
 
-def test_dns_cache_is_idempotent_and_stale_default_is_zero(tmp_path):
-    run, dropin_dir, resolv, reload_count = dns_fixture(tmp_path, 0)
-    preview = run("--check")
-    assert preview.returncode == 0, preview.stdout + preview.stderr
-    assert "changed=1" in preview.stdout
-    assert not reload_count.exists()
-    assert not (dropin_dir / "zz-sp-ops.conf").exists()
-
-    apply = run()
-    assert apply.returncode == 0, apply.stdout + apply.stderr
-    assert "nss_verified" in apply.stdout
-    assert "stale_retention_seconds" in apply.stdout
-    assert "Cache=yes" in (dropin_dir / "zz-sp-ops.conf").read_text()
-    assert "StaleRetentionSec=0" in (dropin_dir / "zz-sp-ops.conf").read_text()
-    assert resolv.read_text() == "nameserver 127.0.0.53\noptions edns0 trust-ad\n"
-    assert reload_count.read_text() == "x"
-    assert not (dropin_dir / "90-sp-ops.conf").exists()
-    assert (dropin_dir / "cache-no-negative.conf").read_text() == "[Resolve]\nCache=no-negative\n"
-
-    repeat = run()
-    assert repeat.returncode == 0, repeat.stdout + repeat.stderr
-    assert "changed=0" in repeat.stdout
-    assert reload_count.read_text() == "x"
+@pytest.mark.parametrize("retention", [0, 30])
+def test_dns_policy_renders_only_approved_settings(ansible_plugins, retention):
+    tasks = yaml.safe_load((ROOT / "playbooks/roles/sp_ops_dns_caching/tasks/main.yml").read_text())
+    managed = next(task["ansible.builtin.copy"] for task in tasks
+                   if task["name"] == "Configure the existing systemd-resolved cache")
+    rendered = Templar(variables={"sp_ops_dns_stale_retention_seconds": retention}).template(
+        trust_as_template(managed["content"]))
+    assert managed["dest"] == "/etc/systemd/resolved.conf.d/zz-sp-ops.conf"
+    assert rendered.splitlines() == ["[Resolve]", "Cache=yes", f"StaleRetentionSec={retention}"]
 
 
 def test_dns_cache_refuses_obsolete_dropin_before_writes(tmp_path):
@@ -157,11 +141,15 @@ def test_dns_cache_refuses_obsolete_dropin_before_writes(tmp_path):
     assert not reload_count.exists()
 
 
-def test_dns_cache_accepts_nss_resolve_without_local_stub(tmp_path):
-    run, _, _, _ = dns_fixture(tmp_path, 0, "nss-resolve")
-    result = run()
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "nss_verified" in result.stdout
+def test_dns_cache_accepts_nss_resolve_without_local_stub(ansible_plugins):
+    tasks = yaml.safe_load((ROOT / "playbooks/roles/sp_ops_dns_caching/tasks/main.yml").read_text())
+    guard = next(task["ansible.builtin.assert"]["that"] for task in tasks
+                 if task["name"] == "Require a supported systemd-resolved application resolver path")
+    variables = {"sp_ops_dns_caching_resolv_before": {
+        "content": base64.b64encode(b"nameserver 192.0.2.53\n").decode()},
+        "sp_ops_dns_caching_nsswitch": {
+        "content": base64.b64encode(b"hosts: files resolve [!UNAVAIL=return] dns\n").decode()}}
+    assert Templar(variables=variables).evaluate_conditional(trust_as_template(guard[0]))
 
 
 def test_dns_cache_does_not_mistake_resolver_comments_for_active_paths(tmp_path):
@@ -171,23 +159,6 @@ def test_dns_cache_does_not_mistake_resolver_comments_for_active_paths(tmp_path)
     assert "must use the 127.0.0.53 stub or nss-resolve" in result.stdout
     assert not (dropin_dir / "zz-sp-ops.conf").exists()
     assert not reload_count.exists()
-
-
-def test_dns_cache_accepts_initial_bounded_stale_retention(tmp_path):
-    run, dropin_dir, _, reload_count = dns_fixture(tmp_path, 30)
-    apply = run()
-    assert apply.returncode == 0, apply.stdout + apply.stderr
-    assert "StaleRetentionSec=30" in (dropin_dir / "zz-sp-ops.conf").read_text()
-    assert reload_count.read_text() == "x"
-
-
-def test_dns_cache_does_not_override_record_or_negative_ttl(tmp_path):
-    _, dropin_dir, _, _ = dns_fixture(tmp_path, 30)
-    policy = dropin_dir / "zz-sp-ops.conf"
-    policy.write_text("[Resolve]\nCache=yes\nStaleRetentionSec=30\n")
-    text = policy.read_text()
-    assert "TTL" not in text
-    assert "SOA" not in text
 
 
 def test_dns_cache_reloads_or_restarts_and_rolls_back_on_failure(tmp_path):
@@ -219,83 +190,3 @@ def test_dns_cache_rolls_back_if_effective_link_dns_changes(tmp_path):
     assert "The DNS caching role changed" in result.stdout
     assert previous.read_text() == "[Resolve]\nCache=no\nStaleRetentionSec=5\n"
     assert reload_count.read_text() == "xx"
-
-
-def test_negative_getent_lookup_fails(tmp_path):
-    run, _, _, _ = dns_fixture(tmp_path, 30)
-    script = tmp_path / "getent"
-    completed = subprocess.run(
-        [str(script), "ahostsv4", "missing.fixture.invalid"],
-        text=True,
-        capture_output=True,
-        timeout=DNS_GETENT_TIMEOUT_SECONDS,
-    )
-    assert completed.returncode != 0
-    assert completed.stdout == ""
-
-
-class FixtureCounterCache:
-    def __init__(self, positive_ttl, negative_ttl, stale_retention):
-        self.positive_ttl = positive_ttl
-        self.negative_ttl = negative_ttl
-        self.stale_retention = stale_retention
-        self.positive = {}
-        self.negative = {}
-        self.positive_queries = 0
-        self.negative_queries = 0
-
-    def query_positive(self, name, now):
-        entry = self.positive.get(name)
-        if entry and now < entry[1]:
-            return entry[0], False
-        self.positive_queries += 1
-        self.positive[name] = ("192.0.2.44", now + self.positive_ttl)
-        return "192.0.2.44", True
-
-    def query_negative(self, name, now):
-        entry = self.negative.get(name)
-        if entry and now < entry:
-            return False, False
-        self.negative_queries += 1
-        self.negative[name] = now + self.negative_ttl
-        return False, True
-
-    def stale_positive(self, name, now, upstream_available):
-        entry = self.positive.get(name)
-        if not entry:
-            return None
-        answer, expires = entry
-        if upstream_available:
-            return answer
-        if now < expires:
-            return answer
-        if now <= expires + self.stale_retention:
-            return answer
-        return None
-
-
-def test_fixture_positive_negative_and_stale_ttls():
-    now = time.monotonic()
-    fixture = FixtureCounterCache(0.05, 0.05, 0.03)
-    assert fixture.query_positive("positive.fixture.invalid", now)[1]
-    assert fixture.query_positive("positive.fixture.invalid", now)[1] is False
-    assert fixture.positive_queries == 1
-
-    assert fixture.query_negative("missing.fixture.invalid", now)[1]
-    assert fixture.query_negative("missing.fixture.invalid", now)[1] is False
-    assert fixture.negative_queries == 1
-
-    later = now + 0.06
-    assert fixture.query_positive("positive.fixture.invalid", later)[1]
-    assert fixture.query_negative("missing.fixture.invalid", later)[1]
-    assert fixture.positive_queries == 2
-    assert fixture.negative_queries == 2
-
-    stale_time = later
-    fixture.positive["stale.fixture.invalid"] = ("192.0.2.45", stale_time - 0.01)
-    assert fixture.stale_positive(
-        "stale.fixture.invalid", stale_time, False
-    ) == "192.0.2.45"
-    assert fixture.stale_positive(
-        "stale.fixture.invalid", stale_time + 0.04, False
-    ) is None

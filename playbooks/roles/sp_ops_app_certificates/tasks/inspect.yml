@@ -1,12 +1,9 @@
 ---
-- name: Verify the selected application checkout
-  ansible.builtin.include_role:
-    name: sp_ops_app_checkout
-    tasks_from: verify.yml
-
 - name: Verify certificate paths are ignored by the application repository
   ansible.builtin.command:
-    argv: [/usr/bin/git, check-ignore, --quiet, --, "{{ item.path }}"]
+    argv: >-
+      {{ ['/usr/bin/git', 'check-ignore', '--']
+         + (sp_ops_certificate_files | map(attribute='path') | list) }}
     chdir: "{{ sp_ops_application.checkout }}"
   environment:
     GIT_CONFIG_GLOBAL: /dev/null
@@ -17,9 +14,11 @@
     ansible_become: false
   check_mode: false
   changed_when: false
-  loop: "{{ sp_ops_certificate_files }}"
-  loop_control:
-    label: "{{ item.path }}"
+  register: sp_ops_app_certificates_ignored
+  failed_when: >-
+    sp_ops_app_certificates_ignored.rc != 0
+    or (sp_ops_app_certificates_ignored.stdout_lines | sort !=
+        sp_ops_certificate_files | map(attribute='path') | sort)
   no_log: true
 
 - name: Inspect prospective certificate directories
@@ -36,28 +35,15 @@
       or (item.stat.isdir | default(false)
           and item.stat.pw_name == sp_ops_application_owner
           and not item.stat.wgrp and not item.stat.woth)
-    fail_msg: Review certificate directory ownership and symlinks.
+    fail_msg: >-
+      Unsafe certificate directory
+      {{ sp_ops_application.checkout }}/{{ item.item }} (owner:
+      {{ item.stat.pw_name | default('unavailable') }}, mode:
+      {{ item.stat.mode | default('unavailable') }}). Expected an
+      operator-owned directory without group or other write access.
   loop: "{{ sp_ops_app_certificates_directories.results }}"
   loop_control:
     label: "{{ item.item }}"
 
-- name: Inspect all destination files before writing any certificates
-  ansible.builtin.stat:
-    path: "{{ sp_ops_application.checkout }}/{{ item.path }}"
-    follow: false
-    checksum_algorithm: sha256
-  loop: "{{ sp_ops_certificate_files }}"
-  register: sp_ops_app_certificates_existing
-  no_log: true
-
-- name: Refuse replacement of different or unsafe certificate material
-  ansible.builtin.assert:
-    that: >-
-      not item.stat.exists
-      or (item.stat.isreg | default(false)
-          and item.stat.pw_name == sp_ops_application_owner
-          and item.stat.checksum == item.item.checksum
-          and item.stat.mode == item.item.mode)
-    fail_msg: Review existing certificate material before approving replacement.
-  loop: "{{ sp_ops_app_certificates_existing.results }}"
-  no_log: true
+- name: Inspect the approved certificate files
+  ansible.builtin.include_tasks: files.yml

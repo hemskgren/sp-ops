@@ -3,6 +3,7 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 emit() { printf '%s=%s\n' "$1" "$2"; }
 release() { awk -F= -v key="$1" '$1 == key {gsub(/"/, "", $2); print $2; exit}' /etc/os-release; }
 
+emit hostname "$(uname -n)"
 emit os "$(release ID)"
 emit version "$(release VERSION)"
 emit architecture "$(uname -m)"
@@ -22,8 +23,6 @@ emit dns "$(timeout 5 getent ahosts localhost >/dev/null 2>&1 && printf 'localho
 emit resolver_config "$(awk '$1 == "nameserver" { print "present"; exit }' /etc/resolv.conf)"
 emit utc "$(date -u +%FT%TZ)"
 emit clock_synchronized "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
-emit resolved-active "$(systemctl is-active systemd-resolved.service 2>/dev/null)"
-emit resolved-stub "$([ "$(awk '$1 == "nameserver" && $2 == "127.0.0.53" { print "yes"; exit }' /etc/resolv.conf)" = yes ] && printf yes)"
 for package in openssh-server docker.io docker-ce podman ufw firewalld; do
     emit "$package" "$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$package" 2>/dev/null | sed -n 's/^installed //p')"
 done

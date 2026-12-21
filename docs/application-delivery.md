@@ -28,12 +28,17 @@ installs, upgrades and removals. Repeat apply verifies the installed package
 and executable without forcing upgrades.
 
 In that external installation directory, create `application.yml` as literal
-data. This initial layout selects one application per installation. The kind,
-Hub ID, deployment instance and inventory alias remain independent. Choose a
-unique, dedicated directory under `/srv`, owned by the inspected SSH user.
-The parent must be an existing root-owned, non-writable directory for other
-users. A full reviewed Git commit is required; when selecting a tag also
-record its approved commit so a moved tag cannot silently change the version.
+data. This layout selects one application per installation. The kind, Hub ID,
+deployment instance and inventory alias remain independent. Select a directory
+under `/srv`, owned by the inspected SSH user. The parent must be an existing
+root-owned directory without group or other write access. Application instances
+may share one checkout when the application's documented deployment model
+supports it and all selections agree on the repository, exact commit and any
+shared configuration. Keep each instance's identity, configuration, certificate
+paths and persistent data distinct. Use separate checkout directories for
+independent versions or editions, and coordinate upgrades of shared checkouts.
+A full reviewed Git commit is required; when selecting a tag also record its
+approved commit so a moved tag cannot silently change the version.
 
 ```yaml
 kind: local
@@ -51,7 +56,15 @@ The repository must be accessible using HTTPS without embedding credentials
 in the URL. The target must match the explicitly selected host alias. Git is
 run as the guarded SSH user; no Docker group grant or agent forwarding is
 required. The first apply clones without checkout, then selects the exact
-commit. Repeat selection is unchanged when the revision is already selected.
+commit. Git clone, fetch and checkout use umask `022` so the dedicated
+checkout's Git metadata satisfies the same permissions required by later
+application roles. Git inspection disables optional index refresh writes.
+For a source-only checkout, Ansible removes group and other write access
+recursively, including permissions inherited by older clones. Once runtime
+files exist, recursive permission changes are skipped to preserve them.
+The checkout role uses the same verification as subsequent delivery operations,
+including after selecting a new revision. Repeat selection is unchanged when
+the revision is already selected.
 Subsequent selection fetches refs and tags when the desired revision changes;
 the checkout refuses tracked modifications, wrong origins and conflicting
 ignored files (`git checkout --no-overwrite-ignore`). Never use a destructive
@@ -104,8 +117,9 @@ the approved identity/settings. Additional non-secret settings files can be
 created as needed; a standalone deployment can explicitly disable other
 application targets using its root settings.
 
-`application_initialize` is independently selected. Existing settings are
-checked across all declared files before writing. The initializer or source
+`application_initialize` is independently selected. The checkout and executable
+paths are inspected once per operation. Existing settings are checked across
+all declared files before writing and verified after initialization. The initializer or source
 transfer runs only if the primary configuration is absent. Missing approved
 non-secret settings may be appended, including when completing an interrupted
 initialization; conflicting or duplicate settings stop with no replacement.
@@ -135,23 +149,30 @@ Git exclusion are checked. Configuration is never sourced as shell code.
 and verifies the installed certificate bundle, selected source revision,
 Hub identity and effective forwarding protections before execution. It runs
 the explicit tracked executables using Ansible's `command` module, literal
-argument lists and the approved working directory. The same wrapper and catalog instance perform check, dry-run up, up -d --build
-and ps. Preview and actual apply must name the same optional service set.
+argument lists and the approved working directory. The same wrapper and catalog
+instance perform check, optional dry-run up, up -d --build and ps. If supplied,
+preview and apply must name the same optional service set.
 Destructive command flags are rejected. Commands execute in order, stopping
 on failure. The command environment is cleared and Docker administration is
 bound to the local Unix socket. There is no application-specific task or plugin loader.
 Configuration/credential initialization is a separate capability and is never
 run by deployment. HTTPS health URLs use the selected host's inspected IP or
 remote loopback, the approved CA, no redirects and no proxy, requiring HTTP 200 and a JSON `status` of `ok`. The wrapper
-check and preview must confirm the selected target, role, Hub ID and environment
-file before actual startup. Configuration hashes, certificate integrity and
+check and any separate preview must confirm the selected target, role, Hub ID
+and environment file before actual startup. Configuration hashes, certificate integrity and
 forwarding guards are also checked after startup. No firewall
 allowance or external exposure is implicitly granted. External connectivity
 must be approved separately; confirm external IPv6 behavior before internet
 exposure. Application check and preview can generate application metadata or
 build images, so deployment check mode only inspects prerequisites and reports
-intended operations. Apply runs the existing application's check and preview
-before startup. Review and approve command arguments, release migration
+intended operations. Apply runs the existing application's check before startup.
+A separate `commands.preview` is optional when the reviewed pinned application
+wrapper already runs and enforces the equivalent preflight and safe dry-run
+inside its apply command. In that case explicitly omit the `preview` entry from
+the installation's existing `commands` mapping after review. The remaining
+commands and settings are unchanged. Existing declarations with `preview`
+continue to execute it before apply. Keep the entry for wrappers that require
+an independent preview. Review and approve command arguments, release migration
 requirements and the service impact before applying an upgrade.
 
 ## Serving certificate upload
@@ -188,7 +209,8 @@ content is placed in inventory, logs or output. The checkout must already be
 at the selected revision and repository. All destination paths must be ignored
 by Git and every directory must be a regular operator-owned directory (or be
 absent). Existing differing or unsafe files are refused before certificate
-writes. The upload uses restrictive key permissions, public certificate mode
+writes. Identical verified files are skipped. The upload uses restrictive key
+permissions, public certificate mode
 0644 and private newly created directories. Existing identical safe files are
 unchanged. Replacement and renewal of running services need separate approval;
 SP-OPS does not restart them merely because a file was delivered. Protect the
@@ -406,6 +428,67 @@ systemd-ask-password 'Managed host sudo password:' | \
 chmod 600 "$credential_dir/$target.vault.yml" "$credential_dir/vault-password.cred"
 ```
 
+To verify that the existing encrypted pair can be unlocked without displaying
+its contents, run from the checkout in Bash with the same `credential_dir`
+and `target` selections:
+
+```bash
+.venv/bin/ansible-vault view --vault-password-file \
+  <(systemd-creds decrypt --user --name=vault-password "$credential_dir/vault-password.cred" -) \
+  "$credential_dir/$target.vault.yml" >/dev/null
+```
+
+The random Vault password and the managed host sudo password are separate
+from the SSH private-key passphrase. The systemd encrypted credential contains
+the Vault unlock password. Ansible decrypts the host Vault file in memory and
+supplies its sudo password through the normal become plugin. The SSH agent
+handles key authentication independently. Interactive provisioning uses
+`ASK_BECOME_PASS=1` and needs no Vault unlock.
+
+To edit the existing host sudo credential, pause its backup timer and wait
+for any already-running backup to finish. Use a private terminal and an editor
+configured to avoid plaintext backups, swap and history:
+
+```bash
+.venv/bin/ansible-vault edit --vault-password-file \
+  <(systemd-creds decrypt --user --name=vault-password "$credential_dir/vault-password.cred" -) \
+  "$credential_dir/$target.vault.yml"
+```
+
+The editor temporarily shows the decrypted YAML. Keep only the
+`ansible_become_password` field. If the host's sudo password changes through
+its normal administration procedure, update this field. Verify the encrypted
+file as above and retain mode `0600`. A Vault edit alone makes no host changes.
+
+To rotate the Vault unlock password itself, keep the timer paused. Retain the
+original encrypted files privately until the replacement pair is verified.
+Create a new encrypted systemd credential and rekey a staged encrypted Vault
+copy using native Ansible tooling:
+
+```bash
+umask 077
+rotation_dir=$(mktemp -d "$credential_dir/.rekey.XXXXXXXX")
+cp "$credential_dir/$target.vault.yml" "$rotation_dir/$target.vault.yml"
+openssl rand -base64 48 | systemd-creds encrypt --user --name=vault-password \
+  - "$rotation_dir/vault-password.cred"
+.venv/bin/ansible-vault rekey --vault-password-file \
+  <(systemd-creds decrypt --user --name=vault-password "$credential_dir/vault-password.cred" -) \
+  --new-vault-password-file \
+  <(systemd-creds decrypt --user --name=vault-password "$rotation_dir/vault-password.cred" -) \
+  "$rotation_dir/$target.vault.yml"
+.venv/bin/ansible-vault view --vault-password-file \
+  <(systemd-creds decrypt --user --name=vault-password "$rotation_dir/vault-password.cred" -) \
+  "$rotation_dir/$target.vault.yml" >/dev/null
+```
+
+Only after all commands succeed, preserve the old encrypted pair in a private
+recovery location and replace both original files with their staged counterparts
+at the same paths, mode `0600`. If an installation has other host Vault files
+using that unlock password, rekey and verify each before replacing the
+credential. The service reads the new credential at its next start. Resume
+its timer after the new pair is verified and qualify a scheduled backup only
+with the required downtime approval.
+
 The following is an illustrative operator-managed service. Substitute the
 actual absolute checkout and encrypted credential paths and installation
 selection. Keep the service and timer outside the automation checkout.
@@ -432,11 +515,13 @@ WantedBy=timers.target
 ```
 
 Approve the daily downtime and retention plan before enabling the timer.
-After starting or unlocking the existing agent, run `ssh-add -l` to confirm
-the approved identity is loaded and `systemctl --user import-environment
-SSH_AUTH_SOCK` to make its socket available to the user service. Repeat after
-reboot or agent replacement. The user manager must be running; a persistent
-timer may attempt a missed run before the key is unlocked. Investigate service
+After login or reboot, select and unlock the existing agent as described in
+[SSH trust](ssh-trust.md#reuse-the-administrator-key). For the GCR agent,
+export `SSH_AUTH_SOCK="/run/user/$(id -u)/gcr/ssh"` in the controller shell.
+Once `ssh-add -l` lists the approved identity, run
+`systemctl --user import-environment SSH_AUTH_SOCK` to make its socket
+available to the user service. Repeat after reboot or agent replacement. The
+user manager must be running; a persistent timer may attempt a missed run before the key is unlocked. Investigate service
 failure using `systemctl --user status` and the private journal, then start the
 service after correcting authentication. Missing agent, Vault credential,
 or sudo access must fail before backup writes. Use `systemctl --user

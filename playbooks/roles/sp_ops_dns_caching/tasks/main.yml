@@ -1,12 +1,4 @@
 ---
-- name: Guard DNS cache policy
-  ansible.builtin.assert:
-    that:
-      - sp_ops_dns_stale_retention_seconds is integer
-      - 0 <= sp_ops_dns_stale_retention_seconds <= 3600
-    fail_msg: >-
-      sp_ops_dns_stale_retention_seconds must be an integer from 0 through 3600.
-
 - name: Check the existing systemd-resolved service
   ansible.builtin.command:
     argv: [/usr/bin/systemctl, is-active, systemd-resolved.service]

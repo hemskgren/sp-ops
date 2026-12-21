@@ -49,70 +49,35 @@ when reload is unavailable, only when the managed drop-in changes. Run the
 same command a second time and require no change to verify native Ansible
 idempotency before live qualification.
 
-## Isolated live qualification
+## Operational verification
 
-The separate `make qualify-dns` operation uses the same guarded inventory,
-SSH trust snapshot, target validation and interactive become path as
-provisioning. It requires the capability enabled and stale retention set to
-zero in the selected private inventory. It tests the actual host
-`systemd-resolved` service and application NSS path.
-
-The runner creates a short-lived network namespace and a dedicated veth pair.
-It assigns a fixture DNS server only to the new host-side test link, disables
-that link as a default DNS route, and limits its route-only domain to the
-unique test suffix. It does not add or change addresses, routes, DHCP or DNS
-settings on existing interfaces. The fixture has no default route and cannot
-reach external DNS. Cleanup removes only the test link, namespace, runtime
-resolved overlay and fixture files. A root-only snapshot in `/run` verifies
-the original interface, route and resolver state afterward. A systemd timer
-repeats cleanup if the controller connection or play is interrupted.
-
-Run from a terminal:
+On the selected, approved host, verify the effective configuration and native
+resolver statistics:
 
 ```sh
-make qualify-dns ENV=lab INSTALLATION=example-a TARGET=node-01 \
-  CAPABILITIES=dns_caching ASK_BECOME_PASS=1
+systemd-analyze cat-config systemd/resolved.conf
+sudo resolvectl statistics
 ```
 
-The qualification performs these checks:
-
-1. Capture current resolved, NSS, interface, route and resolver state in a
-   root-only temporary snapshot; require no collision with test resources.
-2. Verify the persistent cache policy is `Cache=yes` with
-   `StaleRetentionSec=0`.
-3. Configure a temporary runtime overlay with `StaleRetentionSec=30` and
-   verify the last effective merged values and runtime state.
-4. Route only the generated subdomain of `.test` over the dedicated veth.
-   Queries are absolute names (trailing root dot), the test link has
-   `DefaultRoute=no`, and all other names retain their existing resolver
-   routes.
-5. Query positive and nonexistent names through `getent ahostsv4`. Verify
-   fixture-side query counters prove positive and negative cache hits before
-   their five-second TTLs, then re-query after expiry and verify counter
-   increments. A negative `getent` result is expected and checked explicitly.
-6. Warm a positive answer, wait past its TTL, return SERVFAIL from the fixture
-   and measure stale responses relative to the fixture's TTL-expiry timestamp.
-   Repeat before 30 seconds and after 30 seconds. Separately test a silent
-   upstream with a bounded 45-second client wait; record that upstream timeout
-   can consume part or all of the stale-retention interval.
-7. Restore the fixture to healthy responses and verify a fresh answer and
-   increased fixture query counter, demonstrating recovery through resolved.
-8. Remove the runtime overlay, reload or restart resolved, verify effective stale
-   retention is back to zero, and confirm the persistent cache policy remains.
-9. Run cleanup on success or failure; the watchdog timer provides cleanup if
-   the run is interrupted. Verify existing interface addresses, routes, NSS,
-   `/etc/resolv.conf`, DHCP and resolved per-link DNS state are unchanged.
-
-Rollback on reload and verification failures is covered by synthetic tests.
-Do not deliberately cause a resolver reload or verification failure on a live
-host to test rollback.
-
-To restore or verify the normal managed policy independently:
+Require effective `Cache=yes` and the approved stale-retention value (zero
+by default). Choose a normally resolvable application hostname with a
+positive TTL and use the same name for all queries. For example:
 
 ```sh
-make provision ENV=lab INSTALLATION=example-a TARGET=node-01 \
-  CAPABILITIES=dns_caching ASK_BECOME_PASS=1
+getent ahostsv4 example.org
+resolvectl query -t A example.org
+resolvectl query -t A --network=no --synthesize=no --stale-data=no example.org
+sudo resolvectl statistics
 ```
 
-The live qualification does not verify Docker container DNS; that remains
-separate under issue #47.
+Use a hostname appropriate to the installation. The cache-only query must
+succeed while the answer remains cached; compare resolver cache-hit counters
+before and after. Ordinary NSS resolution should work. Do not flush the cache,
+change DNS routing, configure test interfaces or induce upstream failures.
+Repeat guarded `dns_caching` provisioning to verify unchanged configuration
+and resolver idempotency.
+
+Rollback on reload and verification failures remains covered by synthetic
+tests. Controlled positive and negative TTL expiry, bounded stale responses
+and upstream failure/recovery scenarios are deferred. Docker container DNS
+verification remains separate under issue #47.

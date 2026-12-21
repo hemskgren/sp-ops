@@ -87,13 +87,17 @@ def deployment_settings(application, kind="local"):
 
 
 @pytest.mark.parametrize("kind", ["local", "regional"])
-def test_validate_deployment_and_private_source(tmp_path, application, kind):
+@pytest.mark.parametrize("separate_preview", [True, False])
+def test_validate_deployment_and_private_source(tmp_path, application, kind, separate_preview):
     deployment_settings(application, kind)
+    if not separate_preview:
+        del application["deployment"]["commands"]["preview"]
     if kind == "regional":
         write(tmp_path / "regional-initial.env", "HUB_ID=example-hub\nLAN_IP=192.0.2.21\nTOKEN=fixture-credential\n")
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir(mode=0o700)
     validated = validation.application_deployment(application, tmp_path, snapshot, ["192.0.2.21"], initialize=True)
+    assert validated["commands"] == application["deployment"]["commands"]
     assert validated["health"] == application["deployment"]["health"]
     assert validated["configuration"][0]["settings"][0] == {"key": "HUB_ID", "value": "example-hub"}
     if kind == "regional":
@@ -105,7 +109,7 @@ def test_validate_deployment_and_private_source(tmp_path, application, kind):
 
 @pytest.mark.parametrize("case", ["shell", "wrong-instance", "template", "secret", "identity", "destination",
                                   "replace-identity", "replace-unknown",
-                                  "traversal", "destructive", "different-preview"])
+                                  "traversal", "destructive", "different-preview", "missing-check"])
 def test_reject_unsafe_deployment_data(tmp_path, application, case):
     deployment_settings(application)
     deployment = application["deployment"]
@@ -129,6 +133,8 @@ def test_reject_unsafe_deployment_data(tmp_path, application, case):
         deployment["commands"]["apply"][-3:] = ["down", "--volumes"]
     elif case == "different-preview":
         deployment["commands"]["preview"].append("different-service")
+    elif case == "missing-check":
+        del deployment["commands"]["check"]
     else:
         deployment["configuration"][0]["path"] = "../instance/.env"
     with pytest.raises(validation.InvalidConfiguration):
@@ -217,10 +223,17 @@ def test_native_initialization_preserves_credentials_and_settings(tmp_path, appl
     assert "fixture-credential" not in applied.stdout + repeat.stdout + rejected.stdout
 
 
-@pytest.mark.parametrize("case", ["success", "preview-failure", "wrong-hub"])
-def test_native_application_commands_execute_in_order_and_stop_on_failure(tmp_path, case):
-    reported_hub = "different-hub" if case == "wrong-hub" else "example-hub"
-    final = 'test "$2" != preview\n' if case == "preview-failure" else "exit 0\n"
+@pytest.mark.parametrize(("separate_preview", "failure", "expected", "error"), [
+    (True, None, ["check", "preview", "apply", "status"], None),
+    (False, None, ["check", "apply", "status"], None),
+    (True, "preview", ["check", "preview"], "preview command failed"),
+    (False, "apply", ["check", "apply"], "apply command failed"),
+    (False, "identity", ["check"], "did not confirm the approved identity"),
+])
+def test_native_application_commands_execute_in_order_and_stop_on_failure(
+        tmp_path, separate_preview, failure, expected, error):
+    reported_hub = "different-hub" if failure == "identity" else "example-hub"
+    final = f'test "$2" != {failure}\n' if failure in {"preview", "apply"} else "exit 0\n"
     script = write(tmp_path / "compose.sh", "#!/bin/sh\nset -eu\n"
                    "test \"$DOCKER_HOST\" = unix:///var/run/docker.sock\n"
                    "test -z \"${DOCKER_CONTEXT-}\"\nprintf '%s\\n' \"$2\" >> trace\n"
@@ -232,6 +245,8 @@ def test_native_application_commands_execute_in_order_and_stop_on_failure(tmp_pa
     task["ansible.builtin.include_tasks"] = str(ROOT / "playbooks/roles/sp_ops_app_deploy/tasks/command.yml")
     commands = {action: ["./compose.sh", "example-instance", action]
                 for action in ("check", "preview", "apply", "status")}
+    if not separate_preview:
+        del commands["preview"]
     playbook = write(tmp_path / "command-test.yml", yaml.safe_dump([{
         "hosts": "localhost", "connection": "local", "gather_facts": False,
         "vars": {"sp_ops_application": {"checkout": str(tmp_path), "instance": "example-instance",
@@ -247,15 +262,10 @@ def test_native_application_commands_execute_in_order_and_stop_on_failure(tmp_pa
                              capture_output=True, text=True, timeout=30)
     assert preview.returncode == 0 and not (tmp_path / "trace").exists(), preview.stdout + preview.stderr
     result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
-    if case == "success":
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert (tmp_path / "trace").read_text().splitlines() == ["check", "preview", "apply", "status"]
-    elif case == "wrong-hub":
-        assert result.returncode != 0 and "did not confirm the approved identity" in result.stdout
-        assert (tmp_path / "trace").read_text().splitlines() == ["check"]
-    else:
-        assert result.returncode != 0 and "preview command failed" in result.stdout
-        assert (tmp_path / "trace").read_text().splitlines() == ["check", "preview"]
+    assert (result.returncode == 0) == (error is None), result.stdout + result.stderr
+    if error:
+        assert error in result.stdout, result.stdout + result.stderr
+    assert (tmp_path / "trace").read_text().splitlines() == expected
 
 
 def test_git_checkout_preserves_ignored_runtime_files(tmp_path):
@@ -269,7 +279,10 @@ def test_git_checkout_preserves_ignored_runtime_files(tmp_path):
 
     git("init", "-q")
     write(repo / ".gitignore", "runtime.env\n")
-    git("add", ".gitignore")
+    (repo / "scripts").mkdir()
+    executable = write(repo / "scripts/init.sh", "#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    git("add", ".gitignore", "scripts/init.sh")
     git("commit", "-qm", "initial")
     initial = git("rev-parse", "HEAD").stdout.strip()
     write(repo / "app.txt", "updated")
@@ -285,10 +298,42 @@ def test_git_checkout_preserves_ignored_runtime_files(tmp_path):
     tasks = yaml.safe_load((ROOT / "playbooks/roles/sp_ops_app_checkout/tasks/main.yml").read_text())
     task = next(item for item in tasks if item["name"] ==
                 "Select the approved Git commit without overwriting ignored files")
-    command = task["ansible.builtin.command"]["argv"][1:-1]
-    git(*command, upgrade)
+    command = task["ansible.builtin.command"]["argv"][:-1]
+    # Use the real checkout role under the group-writable login umask.
+    destination = tmp_path / "clone"
+    playbook = write(tmp_path / "checkout.yml", yaml.safe_dump([{
+        "hosts": "localhost", "connection": "local", "gather_facts": False,
+        "vars": {"sp_ops_application": {"repository": repo.as_uri(), "checkout": str(destination),
+                                        "version": {"commit": initial}},
+                 "sp_ops_application_owner": getpass.getuser()},
+        "tasks": [{"ansible.builtin.include_role": {"name": "sp_ops_app_checkout"}}],
+    }]))
+    env = {**os.environ, "ANSIBLE_ROLES_PATH": str(ROOT / "playbooks/roles"),
+           "ANSIBLE_CONFIG": str(write(tmp_path / "ansible.cfg", "")),
+           "ANSIBLE_HOME": str(tmp_path / "ansible")}
+    for attempt in ("create", "repair", "repeat"):
+        result = subprocess.run([str(ROOT / ".venv/bin/ansible-playbook"), "-i", "localhost,", str(playbook)],
+                                cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, umask=0o002)
+        assert result.returncode == 0, result.stdout + result.stderr
+        if attempt == "create":
+            (destination / "scripts").chmod(0o775)
+            (destination / "scripts/init.sh").chmod(0o775)
+        elif attempt == "repair":
+            assert (destination / "scripts").stat().st_mode & 0o777 == 0o755
+            assert (destination / "scripts/init.sh").stat().st_mode & 0o777 == 0o755
+            write(destination / "runtime.env", "existing runtime settings").chmod(0o660)
+        else:
+            assert "changed=0" in result.stdout, result.stdout
+            assert (destination / "runtime.env").stat().st_mode & 0o777 == 0o660
+            assert (destination / "runtime.env").read_text() == "existing runtime settings"
+    metadata = destination / ".git"
+    assert metadata.is_dir() and metadata.stat().st_mode & 0o022 == 0
+    assert all(path.stat().st_mode & 0o022 == 0 for path in metadata.rglob("*"))
+    subprocess.run([*command, upgrade], cwd=repo, check=True,
+                   capture_output=True, timeout=15, umask=0o002)
     assert (repo / "runtime.env").read_text() == "existing private runtime settings"
-    rejected = git(*command, conflict, check=False)
+    rejected = subprocess.run([*command, conflict], cwd=repo,
+                              capture_output=True, timeout=15, umask=0o002)
     assert rejected.returncode != 0
     assert git("rev-parse", "HEAD").stdout.strip() == upgrade
     assert (repo / "runtime.env").read_text() == "existing private runtime settings"

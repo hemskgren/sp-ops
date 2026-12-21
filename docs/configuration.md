@@ -60,6 +60,10 @@ The available roles are [base provisioning](base-provisioning.md),
 [application source and certificate delivery](application-delivery.md).
 See [application database and broker backup](application-delivery.md#application-database-and-broker-backup)
 for the optional installation-specific backup declaration.
+Select `CAPABILITIES=baseline` to apply the enabled host capabilities using
+the [baseline workflow](getting-started.md#provision-an-approved-host-baseline).
+The baseline is a selection, so do not add `baseline` as an inventory capability.
+
 [Capability decision](adr/0004-capabilities.md)
 
 The connection settings accepted in this phase are `ansible_host`,

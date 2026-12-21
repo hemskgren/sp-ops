@@ -9,10 +9,10 @@ action. Define approved time sources in the installation's external
 | --- | --- |
 | `preserve` (default) | Keep the current Chrony policy. Inspect effective synchronization without changing any source input. |
 | `provider` | Keep Chrony's provider and DHCP source integration eligible. Verify effective synchronization without enforcing a source list. |
-| `explicit` | Stage and activate installation-approved sources. Verify that only those sources can participate. |
+| `explicit` | Migrate, stage and activate installation-approved sources. Verify that only those sources can participate. |
 
 Preserve and provider modes default to read-only verification and reject
-stage or activate. They leave existing time and DHCP configuration in place.
+stage, activate or migrate. They leave existing time and DHCP configuration in place.
 Any declared server or pool list applies only in explicit mode.
 Restoring provider inputs after an explicit migration uses the reviewed
 rollback procedure. Selecting provider mode alone leaves Chrony's files
@@ -66,6 +66,11 @@ Chrony rotate members. It never uses a frozen IP list or reverse DNS to
 establish pool membership. DNS and NTP are subject to the installation's
 network trust policy.
 
+The [host baseline workflow](getting-started.md#provision-an-approved-host-baseline)
+uses effective-policy verification whenever `time_sync` is enabled. It
+stops on an unmet migration prerequisite. Stage, activate and the one-time
+migration below are separate explicitly approved operations.
+
 ## Isolation prerequisites
 
 Activation and verification require the running Chrony service to use an
@@ -97,36 +102,77 @@ blocks startup-step directives because it cannot confirm the daemon has
 exhausted that window. It also never invokes an immediate `chronyc makestep`.
 Review any boot correction policy separately from the service's running policy.
 
-1. **Record and back up.** Capture the effective configuration, service
-   options, tracking and source reports, UTC/RTC convention and current
-   DNS and route state. Back up the Chrony configuration, source files
-   and service options with permissions intact. Agree on maximum offset,
-   holdover duration and recovery criteria. Rehearse on an equivalent
-   disposable host before scheduling the real migration.
-2. **Warm an approved source.** Keep the existing selected source while
-   gathering samples from the approved pool under a reviewed no-step
-   runtime policy. If the running process's step policy cannot be
-   established, stop and qualify the transition separately. Confirm
-   the approved pool is reachable and healthy before retiring any source.
-3. **Load the isolated policy in a maintenance window.** Prepare and parse
-   a single Chrony configuration that retains the relevant non-source
-   settings, uses only the approved source directory, and excludes inline
-   sources, DHCP NTP imports and step directives. Keep network DHCP, DNS
-   and routes unchanged. A source reload alone cannot discard an old
-   daemon's configured source directories. If a restart is required,
-   use the rehearsed holdover plan and preserve matching source samples
-   where supported (`chronyc dump`, configured `dumpdir`, and reviewed
-   `chronyd -r -R` options on Linux). Omit `-s`, which can set system
-   time from the RTC or drift file. Holdover keeps the clock running
-   during a brief daemon transition. It does not guarantee uninterrupted
-   synchronized status.
-4. **Verify or roll back.** After loading, compare tracking, offset,
-   selected source, reachability and active source files with the approved
-   policy. Confirm DHCP renewals still preserve network and DNS behavior
-   and cannot add NTP sources to Chrony. On failure or missed timing
-   bounds, restore the saved files and service options using the rehearsed
-   no-step recovery. Check live synchronization again before retrying.
-   Then use the guarded SP-OPS stage, activate and verify workflow.
+Use `TIME_ACTION=migrate` only after approving the selected host, installation,
+explicit NTP policy, maintenance window and independent recovery access.
+Preview first; it inspects the installed Chrony version, existing daemon and
+source files, current synchronization, source name resolution and candidate
+configuration parsing, without writing or restarting the service.
+
+```sh
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=time_sync TIME_ACTION=migrate CHECK=1
+```
+
+Apply the separately approved migration:
+
+```sh
+make provision ENV=lab INSTALLATION=example-a TARGET=node-01 CAPABILITIES=time_sync TIME_ACTION=migrate
+```
+
+Add `ASK_BECOME_PASS=1` for interactive sudo. The native equivalent is:
+
+```sh
+SP_OPS_ENV=lab SP_OPS_INSTALLATION=example-a SP_OPS_TARGET=node-01 \
+  SP_OPS_CAPABILITIES=time_sync SP_OPS_TIME_ACTION=migrate \
+  sh playbooks/validate-local.sh provision --check
+```
+
+Omit `--check` for apply. The migration is independent of staging and
+activation. It installs the managed active source file directly; the host
+baseline subsequently verifies the resulting policy. A repeat migration on
+an already isolated, verified host reports zero changes.
+
+The initial automated migration qualifies the Ubuntu-packaged Chrony 4.8
+service with its reviewed original source directories, startup step rule
+and supported non-source settings. Unexpected service options, other
+configurations, existing managed files, unresolved approved source names,
+or an unhealthy incumbent require review. The operation:
+
+1. Saves the original main configuration and active source files in a private
+   root-owned recovery directory and checks the copies against their original
+   SHA-256 digests. It records current synchronization and static network settings.
+2. Disables automatic stepping using the two-argument `chronyc makestep 1 0`
+   command (zero future updates eligible for stepping). It persists a no-step
+   version of the original policy, retaining its source inputs and running
+   daemon. The command without arguments would force a clock step and is
+   never used. Approved sources warm with `noselect` while the incumbent
+   remains selected. At least six measurements and the original source name
+   are required before allowing a candidate to be selected.
+3. Verifies the selected approved source and remaining clock correction
+   at or below 100 ms before replacing source files. Installs the parsed
+   isolated policy, retaining effective non-source settings, and performs
+   one controlled restart without a step rule or a clock-setting option.
+   Linux holdover retains clock compensation during the brief restart;
+   continuous synchronized status is not guaranteed. The restart and
+   synchronization wait share a 90-second bound.
+4. Verifies the actual running daemon, exclusive approved sources, absence
+   of unresolved peers, measured correction and unchanged addressing,
+   routing and DNS policy. DHCP NTP files and hooks remain untouched outside
+   Chrony's source inputs. On a subsequent natural DHCP renewal, use
+   `TIME_ACTION=verify` to confirm continued synchronization.
+
+An operation failure before restart removes only the newly created warming
+file and restores the original sources if needed. If a restart has been
+attempted, rollback stops the new daemon, restores the original source
+files and starts Chrony using the previous policy with the startup step
+rule removed. Once original-source synchronization is verified, it restores
+the exact original persistent configuration without another restart. The
+running recovery daemon deliberately retains its no-step policy; review
+this distinction before retrying or restarting the service. Original
+configuration and the private recovery directory are retained for review.
+If recovery itself fails or the connection is lost, use independent access
+and the reported backup location to inspect and recover the service. The
+Ansible rescue path cannot execute through a lost connection. No automatic
+host reboot or network configuration change is performed.
 
 [Chrony configuration and clock stepping](https://chrony-project.org/doc/4.7/chrony.conf.html) ·
 [Chrony monitoring and source reload](https://chrony-project.org/doc/4.7/chronyc.html) ·

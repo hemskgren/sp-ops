@@ -1,10 +1,4 @@
 ---
-- name: Guard the selected journal limit
-  ansible.builtin.assert:
-    that:
-      - sp_ops_journal_max_use_mb is integer
-      - 1 <= sp_ops_journal_max_use_mb <= 2**43 - 1
-
 - name: Require existing active journald with reload support
   ansible.builtin.command:
     argv: [/usr/bin/systemctl, show, systemd-journald.service,

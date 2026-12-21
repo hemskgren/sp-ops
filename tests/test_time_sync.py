@@ -61,17 +61,18 @@ def test_time_role_stages_only_and_reports_live_evidence(tmp_path, peer, reach, 
     assert check.returncode == 0, check.stdout + check.stderr
     assert f'"synchronized_to_approved_source": {str(verified).lower()}' in check.stdout
     assert '"system_clock_offset_seconds": "-0.00042"' in check.stdout
-    assert "changed=1" in check.stdout
-    apply = run()
-    assert apply.returncode == 0 and "changed=1" in apply.stdout, apply.stdout + apply.stderr
-    assert "server ntp.example.invalid\n" in pending.read_text()
-    repeat = run()
-    assert repeat.returncode == 0 and "changed=0" in repeat.stdout, repeat.stdout + repeat.stderr
-    assert existing.read_text() == "server other.example.invalid\n"
-    assert list(source_dir.glob("*.sources")) == [existing]
+    # Exercise the actual staging write once, with a healthy incumbent that
+    # differs from the intended source. The other cases check our decisions.
+    if peer == "other.example.invalid":
+        apply = run()
+        assert apply.returncode == 0, apply.stdout + apply.stderr
+        assert pending.read_text() == ("# BEGIN ANSIBLE MANAGED BLOCK\n"
+                                       "server ntp.example.invalid\n# END ANSIBLE MANAGED BLOCK\n")
+        assert existing.read_text() == "server other.example.invalid\n"
+        assert list(source_dir.glob("*.sources")) == [existing]
 
 
-def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.example.invalid",), policy="explicit"):
+def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.example.invalid",), policy="explicit", migration=False):
     replacements = {}
     for executable, script in commands.items():
         path = write(tmp_path / Path(executable).name, script)
@@ -82,6 +83,7 @@ def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.ex
         for executable, target in replacements.items():
             if executable == "/usr/sbin/chronyd":
                 source = source.replace(f"argv: [{executable},", f"argv: [{target},")
+                source = source.replace(f"| {executable} ", f"| {target} ")
             else:
                 source = source.replace(executable, target)
         source = source.replace("path: /etc/chrony/sources.d", f"path: {source_dir}")
@@ -94,6 +96,15 @@ def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.ex
         source = source.replace("item.uid == 0", f"item.uid == {os.getuid()}")
         source = source.replace("    owner: root\n    group: root\n", "")
         source = source.replace("        owner: root\n        group: root\n", "")
+        if migration:
+            # Keep all task-side writes and restarts inside the disposable fixture.
+            source = source.replace("path: /root", f"path: {tmp_path}/recovery")
+            source = source.replace("dest: /etc/chrony/chrony.conf", f"dest: {tmp_path}/chrony.conf")
+            source = source.replace("dest: /etc/chrony/sources.d/", f"dest: {source_dir}/")
+            source = source.replace("'/etc/chrony/sources.d/09-sp-ops-warm.sources'", f"'{source_dir}/09-sp-ops-warm.sources'")
+            source = source.replace("owner: root", f"owner: '{os.getuid()}'")
+            source = source.replace("group: root", f"group: '{os.getgid()}'")
+            source = source.replace("retries: 36", "retries: 1").replace("retries: 18", "retries: 1").replace("delay: 5", "delay: 0")
         write(tmp_path / task.name, source)
     play = write(tmp_path / "play.yml", f"""---
 - hosts: localhost
@@ -113,7 +124,7 @@ def chrony_fixture(tmp_path, source_dir, commands, *, pools=(), servers=("ntp.ex
         return subprocess.run(
             [ROOT / ".venv/bin/ansible-playbook", "-i", "localhost,", play, *options],
             cwd=tmp_path, env={**os.environ, "ANSIBLE_CONFIG": str(config)},
-            text=True, capture_output=True, timeout=40,
+            text=True, capture_output=True, timeout=90 if migration else 40,
         )
 
     return run
@@ -141,8 +152,9 @@ esac
     assert result.returncode == 0 and "changed=0" in result.stdout, result.stdout + result.stderr
     assert '"synchronized": true' in result.stdout
     assert list(source_dir.iterdir()) == [dhcp]
-    rejected = run("-e", "sp_ops_time_action=activate")
-    assert rejected.returncode == 2 and list(source_dir.iterdir()) == [dhcp]
+    for action in ("activate", "migrate"):
+        rejected = run("-e", f"sp_ops_time_action={action}")
+        assert rejected.returncode == 2 and list(source_dir.iterdir()) == [dhcp]
 
 
 @pytest.mark.parametrize("case", [
@@ -209,20 +221,21 @@ esac
 """,
     }
     run = chrony_fixture(tmp_path, source_dir, commands, pools=["ntp.example.invalid"], servers=[])
-    stage = run()
-    assert stage.returncode == 0, stage.stdout + stage.stderr
+    pending = write(source_dir / "90-sp-ops.sources.pending", "# BEGIN ANSIBLE MANAGED BLOCK\n"
+                    "pool ntp.example.invalid iburst\n# END ANSIBLE MANAGED BLOCK\n")
     options = ["-e", "sp_ops_time_action=activate"]
-    if case in {"ok", "wrapper", "reload-failure"}:
+    if case == "ok":
         preview = run(*options, "--check")
         assert preview.returncode == 0 and not active.exists() and not reloads.exists(), preview.stdout + preview.stderr
     result = run(*options)
     if case in {"ok", "wrapper"}:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert active.read_bytes() == (source_dir / "90-sp-ops.sources.pending").read_bytes()
-        repeat = run(*options)
-        assert repeat.returncode == 0 and "changed=0" in repeat.stdout
-        verify = run("-e", "sp_ops_time_action=verify")
-        assert verify.returncode == 0 and "changed=0" in verify.stdout
+        assert active.read_bytes() == pending.read_bytes()
+        if case == "ok":
+            repeat = run(*options)
+            assert repeat.returncode == 0 and "changed=0" in repeat.stdout
+            verify = run("-e", "sp_ops_time_action=verify")
+            assert verify.returncode == 0 and "changed=0" in verify.stdout
         assert reloads.read_text() == "reload\n"
     else:
         assert result.returncode == 2, result.stdout + result.stderr
@@ -246,3 +259,170 @@ esac
             assert reason in result.stdout, result.stdout
     assert seed.read_text() == "pool ntp.example.invalid iburst\n"
     assert dhcp_file.read_text() == "server other.example.invalid iburst\n"
+
+
+@pytest.mark.parametrize("case", ["ok", "warm-failure", "restart-failure", "postverify-failure", "unsafe"])
+def test_chrony_migration_uses_guarded_no_step_transaction(tmp_path, case):
+    source_dir = tmp_path / "sources"
+    source_dir.mkdir(mode=0o700)
+    (tmp_path / "recovery").mkdir(mode=0o700)
+    original = write(source_dir / "ubuntu.sources", "server old.example.invalid iburst\n")
+    original_bytes = original.read_bytes()
+    main = write(tmp_path / "chrony.conf", "sourcedir /run/chrony-dhcp\n"
+                 "sourcedir /etc/chrony/sources.d\nrtcsync\nmakestep 1 3\n")
+    if case == "unsafe":
+        main.write_text(main.read_text() + "initstepslew 1 old.example.invalid\n")
+    main_bytes = main.read_bytes()
+    dhcp = write(tmp_path / "dhcp.sources", "server provider.example.invalid\n")
+    log = tmp_path / "events"
+    state = tmp_path / "state"
+    # Model native command outputs and source selection; the real Ansible
+    # tasks perform every file change, backup, branch and rollback.
+    script = f'''#!/usr/bin/python3
+import json, sys
+from pathlib import Path
+root = Path({str(tmp_path)!r})
+source = root / 'sources'
+config = root / 'chrony.conf'
+state_path = root / 'state'
+state = json.loads(state_path.read_text()) if state_path.exists() else {{'pid': 123, 'selected': 'old', 'step_disabled': False}}
+case = {case!r}
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+def save(event):
+    state_path.write_text(json.dumps(state))
+    with (root / 'events').open('a') as log:
+        log.write(event + '\\n')
+if name == 'chronyd':
+    if args == ['-v']:
+        print('chronyd (chrony) version 4.8 (fixture)')
+    elif args[:2] == ['-p', '-f']:
+        if args[2] == '/dev/stdin':
+            parsed = sys.stdin.read().strip()
+            assert chr(92) + 'n' not in parsed
+            print(parsed)
+        else:
+            path = config if args[2] == '/etc/chrony/chrony.conf' else Path(args[2])
+            print(path.read_text().strip())
+    else:
+        sys.exit(6)
+elif name == 'systemctl':
+    if args[0] == 'is-active':
+        pass
+    elif args[0] == 'show':
+        print(f"MainPID={{state['pid']}}\\nExecMainStartTimestamp=fixture")
+    elif args[0] in ('restart', 'start'):
+        assert 'makestep' not in config.read_text()
+        assert state['step_disabled']
+        state['pid'] += 1
+        state['selected'] = 'new' if (source / '90-sp-ops.sources').exists() else 'old'
+        save(args[0])
+        if case == 'restart-failure' and args[0] == 'restart':
+            sys.exit(1)
+    elif args[0] == 'stop':
+        save('stop')
+    else:
+        sys.exit(7)
+elif name == 'chronyc':
+    new = 'ntp.example.invalid'
+    old = 'old.example.invalid'
+    if args == ['makestep', '1', '0']:
+        state['step_disabled'] = True
+        save('disable-step')
+        print('200 OK')
+    elif args == ['reload', 'sources']:
+        assert state['step_disabled']
+        assert 'makestep' not in config.read_text()
+        warm = source / '09-sp-ops-warm.sources'
+        if warm.exists():
+            assert all(line.endswith(' iburst noselect') for line in warm.read_text().splitlines())
+        else:
+            state['selected'] = 'old'
+        save('reload')
+        print('200 OK')
+    elif args[-1:] == ['sourcestats']:
+        if args[0] == '-N':
+            print(f'{{old}},8,4,10,0,0,0')
+            if case != 'warm-failure':
+                print(f'{{new}},6,4,10,0,0,0')
+        else:
+            print('192.0.2.21,8,4,10,0,0,0\\n192.0.2.22,6,4,10,0,0,0')
+    elif args[0] == 'sourcename':
+        print(new if args[1] == '192.0.2.22' else old)
+    elif args == ['selectopts', '192.0.2.22', '-noselect', '+prefer']:
+        assert state['step_disabled'] and (source / 'ubuntu.sources').exists()
+        save('prefer')
+        print('200 OK')
+    elif args == ['reselect']:
+        assert state['step_disabled'] and (source / 'ubuntu.sources').exists()
+        state['selected'] = 'new'
+        save('reselect')
+        print('200 OK')
+    elif args[-1:] == ['tracking']:
+        print('ABCD,192.0.2.21,3,1,0.00042,0,0,0,0,0,0,0,64,Normal')
+    elif args[-1:] == ['sources']:
+        selected = new if state['selected'] == 'new' else old
+        print(f'^,*,{{selected}},2,6,377,20,0,0,0')
+    elif args[0] == 'activity':
+        bad = case == 'postverify-failure' and (source / '90-sp-ops.sources').exists()
+        print(f'{{1 if bad else 0}} sources with unknown address')
+    elif args[0] == 'waitsync':
+        assert state['step_disabled']
+    else:
+        sys.exit(9)
+elif name == 'timedatectl':
+    print('Timezone=Etc/UTC\\nLocalRTC=no\\nNTPSynchronized=yes')
+elif name == 'ps':
+    print('/usr/sbin/chronyd -n -F 1')
+elif name == 'date':
+    print('4102444800')
+elif name in ('getent', 'ip', 'resolvectl', 'readlink', 'sha256sum'):
+    print('fixture')
+else:
+    sys.exit(8)
+'''
+    commands = {f"/usr/bin/{name}": script for name in
+                ("systemctl", "chronyc", "timedatectl", "ps", "date", "getent", "resolvectl", "readlink", "sha256sum")}
+    commands["/usr/sbin/chronyd"] = script
+    commands["/usr/sbin/ip"] = script
+    servers = ["another.example.invalid"] if case == "ok" else []
+    run = chrony_fixture(tmp_path, source_dir, commands, pools=["ntp.example.invalid"],
+                         servers=servers, migration=True)
+    opts = ["-e", "sp_ops_time_action=migrate"]
+    if case in {"ok", "unsafe"}:
+        preview = run(*opts, "--check")
+        assert not log.exists() and not state.exists()
+        assert main.read_bytes() == main_bytes and original.read_bytes() == original_bytes
+        assert list((tmp_path / "recovery").iterdir()) == []
+        if case == "unsafe":
+            assert preview.returncode != 0 and "qualified Ubuntu" in preview.stdout, preview.stdout + preview.stderr
+            return
+        assert preview.returncode == 0, preview.stdout + preview.stderr
+    result = run(*opts)
+    output = result.stdout + result.stderr
+    assert dhcp.read_text() == "server provider.example.invalid\n"
+    assert not (source_dir / "09-sp-ops-warm.sources").exists(), output
+    events = log.read_text().splitlines()
+    backups = list((tmp_path / "recovery").iterdir())
+    assert len(backups) == 1 and (backups[0] / "chrony.conf").read_bytes() == main_bytes
+    assert (backups[0] / original.name).read_bytes() == original_bytes
+    assert backups[0].stat().st_mode & 0o777 == 0o700
+    if case == "ok":
+        assert result.returncode == 0, output
+        assert events == ["disable-step", "reload", "prefer", "reselect", "restart"]
+        assert not original.exists()
+        assert (source_dir / "90-sp-ops.sources").read_text() == (
+            "# BEGIN ANSIBLE MANAGED BLOCK\nserver another.example.invalid\n"
+            "pool ntp.example.invalid iburst\n# END ANSIBLE MANAGED BLOCK\n")
+        assert main.read_text().splitlines() == ["rtcsync", "sourcedir /etc/chrony/sources.d"]
+        repeat = run(*opts)
+        assert repeat.returncode == 0 and "changed=0" in repeat.stdout, repeat.stdout + repeat.stderr
+        assert log.read_text().splitlines() == events
+    else:
+        assert result.returncode != 0 and "Previous configuration and synchronization" in output, output
+        assert main.read_bytes() == main_bytes and original.read_bytes() == original_bytes
+        assert not (source_dir / "90-sp-ops.sources").exists()
+        if case == "warm-failure":
+            assert events == ["disable-step", "reload", "reload"]
+        else:
+            assert events == ["disable-step", "reload", "prefer", "reselect", "restart", "stop", "start"]

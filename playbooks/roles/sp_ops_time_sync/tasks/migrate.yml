@@ -1,0 +1,21 @@
+---
+- name: Inspect whether the source policy is already isolated
+  ansible.builtin.set_fact:
+    sp_ops_time_sync_already_isolated: >-
+      {{ sp_ops_time_sync_config.stdout_lines
+         | select('match', '(?i)^sourcedir( |$)') | list
+         == ['sourcedir /etc/chrony/sources.d'] }}
+
+- name: Verify an already migrated host without changes
+  ansible.builtin.include_tasks: isolation.yml
+  when: sp_ops_time_sync_already_isolated
+
+- name: Inspect the qualified original policy and preview migration
+  ansible.builtin.include_tasks: migrate-prepare.yml
+  when: not sp_ops_time_sync_already_isolated
+
+- name: Apply the explicitly selected migration
+  ansible.builtin.include_tasks: migrate-apply.yml
+  when:
+    - not sp_ops_time_sync_already_isolated
+    - not ansible_check_mode

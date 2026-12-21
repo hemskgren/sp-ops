@@ -62,7 +62,7 @@ if case.startswith("base-"):
     with Path(__file__).with_name("contacts").open("a") as log:
         log.write("contact\\n")
 if command[0] == "/usr/bin/timeout":
-    print("os=ubuntu\\nversion=26.04.1 LTS\\narchitecture=x86_64")
+    print("hostname=fixture-host.example.test\\nos=ubuntu\\nversion=26.04.1 LTS\\narchitecture=x86_64")
     print("python=" if case == "base-no-python" else "python=3.14.4")
     print("administration=" + {"'unavailable'" if unprivileged else "'root'"})
     print("complete=yes")
@@ -218,8 +218,9 @@ def test_guarded_sudo_transport(ssh_service, monkeypatch, case):
 
 def test_minimal_python_findings():
     facts, errors, warnings = validation.probe_findings(
-        "os=ubuntu\nversion=26.04.1 LTS\narchitecture=x86_64\n"
+        "hostname=fixture-host.example.test\nos=ubuntu\nversion=26.04.1 LTS\narchitecture=x86_64\n"
         "python=\nadministration=unavailable\nfirewalld-active=active\ncomplete=yes\n")
+    assert facts["hostname"] == "fixture-host.example.test"
     assert facts["python"] == "unavailable"
     assert len(errors) == 1 and "Python" in errors[0]
     assert any("firewalld" in warning for warning in warnings)

@@ -1,0 +1,39 @@
+---
+- name: Inspect the isolated source directory
+  ansible.builtin.stat:
+    path: /etc/chrony/sources.d
+    follow: false
+  register: sp_ops_time_sync_directory
+
+- name: Require a root-owned source directory
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_directory.stat.isdir | default(false)
+      - sp_ops_time_sync_directory.stat.uid == 0
+      - not sp_ops_time_sync_directory.stat.wgrp
+      - not sp_ops_time_sync_directory.stat.woth
+
+- name: Enumerate all active source files
+  ansible.builtin.find:
+    paths: /etc/chrony/sources.d
+    patterns: '*.sources'
+    file_type: any
+    hidden: true
+    get_checksum: "{{ sp_ops_time_action == 'migrate' }}"
+    checksum_algorithm: sha256
+  register: sp_ops_time_sync_files
+
+- name: Require a complete source file inventory
+  ansible.builtin.assert:
+    that: sp_ops_time_sync_files.skipped_paths | default({}) | length == 0
+
+- name: Reject writable or redirected active source files
+  ansible.builtin.assert:
+    that:
+      - item.isreg
+      - item.uid == 0
+      - item.nlink == 1
+      - item.mode[-2:] is match('^[0145]{2}$')
+  loop: "{{ sp_ops_time_sync_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"

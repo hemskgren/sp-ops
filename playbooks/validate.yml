@@ -8,6 +8,11 @@
       sp_ops_validate:
       register: validation
 
+    - name: Show the authenticated preflight target
+      ansible.builtin.debug:
+        var: validation.target_summary
+      when: validation.target_summary is defined
+
     - name: Show validated selection
       ansible.builtin.debug:
         var: validation.selection

@@ -223,7 +223,7 @@ def test_dns_cache_stale_retention_validation():
     values = {"sp_ops_schema_version": 1, "sp_ops_environment": "lab",
               "sp_ops_installation": "example-a",
               "sp_ops_capabilities": {"dns_caching": True}}
-    assert validation.validate_policy(values, "lab", "example-a", "dns_caching")
+    assert validation.validate_policy(values, "lab", "example-a", "dns_caching")[1] == ["dns_caching"]
     for retention in (-1, 3601, 30.0, True, "30"):
         invalid = {**values, "sp_ops_dns_stale_retention_seconds": retention}
         with pytest.raises(validation.InvalidConfiguration, match="0 through 3600"):
@@ -235,7 +235,7 @@ def test_security_updates_and_logging_are_independent():
               "sp_ops_installation": "example-a"}
     for capability in ("security_updates", "logging"):
         policy = {**values, "sp_ops_capabilities": {capability: True}}
-        assert validation.validate_policy(policy, "lab", "example-a", capability)
+        assert validation.validate_policy(policy, "lab", "example-a", capability)[1] == [capability]
         other = "logging" if capability == "security_updates" else "security_updates"
         with pytest.raises(validation.InvalidConfiguration, match="disabled"):
             validation.validate_policy(policy, "lab", "example-a", other)
@@ -251,9 +251,9 @@ def test_docker_requires_enabled_firewall():
     with pytest.raises(validation.InvalidConfiguration, match="all-source SSH ingress"):
         validation.validate_policy(values, "lab", "example-a", "docker")
     values["sp_ops_firewall_allow_ssh_from_anywhere"] = True
-    assert validation.validate_policy(values, "lab", "example-a", "docker")
+    assert validation.validate_policy(values, "lab", "example-a", "docker")[1] == ["docker"]
     values["sp_ops_capabilities"]["docker"] = False
-    assert validation.validate_policy(values, "lab", "example-a", "firewall")
+    assert validation.validate_policy(values, "lab", "example-a", "firewall")[1] == ["firewall"]
 
 
 @pytest.mark.parametrize("ports,sources,valid", [
@@ -270,7 +270,7 @@ def test_firewall_application_ingress_policy(ports, sources, valid):
               "sp_ops_firewall_allow_ssh_from_anywhere": True,
               "sp_ops_firewall_application_ports": ports, "sp_ops_firewall_application_sources": sources}
     if valid:
-        assert validation.validate_policy(values, "lab", "example-a", "firewall")
+        assert validation.validate_policy(values, "lab", "example-a", "firewall")[1] == ["firewall"]
         rules = validation.firewall_application_rules(values)
         assert len(rules) == len(ports) * len(sources) * 2
         if rules:
@@ -300,7 +300,7 @@ def test_journal_limit_requires_positive_integer(limit):
               "sp_ops_capabilities": {"logging": True},
               "sp_ops_journal_max_use_mb": limit}
     with pytest.raises(validation.InvalidConfiguration, match="positive integer"):
-        validation.validate_policy(values, "lab", "example-a", "logging")
+        validation.validate_policy(values, "lab", "example-a", "baseline")
 
 
 @pytest.mark.parametrize("directive", [
@@ -512,3 +512,12 @@ def test_checkout_update_preserves_external_settings(tmp_path):
     recreated = native(replacement, env)
     assert recreated.returncode == 0, recreated.stdout + recreated.stderr
     assert {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()} == original
+
+
+def test_guarded_snapshot_requires_launcher_provision(tmp_path, monkeypatch):
+    monkeypatch.setenv("SP_OPS_RUN_DIR", str(tmp_path))
+    monkeypatch.setenv("SP_OPS_OPERATION", "provision")
+    assert validation.provision_snapshot() == tmp_path / "provision"
+    monkeypatch.setenv("SP_OPS_OPERATION", "validate")
+    with pytest.raises(validation.InvalidConfiguration, match="SP-OPS launcher"):
+        validation.provision_snapshot()

@@ -1,0 +1,108 @@
+---
+- name: Stop the new daemon before restoring a no-step recovery policy
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, stop, chrony.service]
+  changed_when: true
+  when: sp_ops_time_sync_restart_started
+
+- name: Remove the warming file created by this run
+  ansible.builtin.file:
+    path: /etc/chrony/sources.d/09-sp-ops-warm.sources
+    state: absent
+  when:
+    - not ansible_check_mode
+    - sp_ops_time_sync_warm_file.changed | default(false)
+
+- name: Restore the original persistent files after cutover started
+  when: sp_ops_time_sync_cutover_started
+  block:
+    - name: Remove the newly created active policy
+      ansible.builtin.file:
+        path: /etc/chrony/sources.d/90-sp-ops.sources
+        state: absent
+
+    - name: Restore original active source files with their permissions
+      ansible.builtin.copy:
+        src: "{{ sp_ops_time_sync_backup.path }}/{{ item.path | basename }}"
+        dest: "{{ item.path }}"
+        remote_src: true
+        owner: "{{ item.uid }}"
+        group: "{{ item.gid }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ sp_ops_time_sync_original_files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Restore the previous policy without clock stepping for recovery
+      ansible.builtin.copy:
+        dest: /etc/chrony/chrony.conf
+        content: "{{ sp_ops_time_sync_recovery_config }}"
+        owner: root
+        group: "{{ sp_ops_time_sync_original_main_stat.gid }}"
+        mode: "{{ sp_ops_time_sync_original_main_stat.mode }}"
+        validate: >-
+          /bin/bash -o pipefail -c
+          '/bin/cat -- "$1" | /usr/sbin/chronyd -p -f /dev/stdin'
+          -- "%s"
+
+- name: Restart the original sources under the no-step recovery policy
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/timeout
+      - '90'
+      - /bin/sh
+      - -ec
+      - >-
+        /usr/bin/systemctl start chrony.service &&
+        exec /usr/bin/chronyc waitsync 18 0.1 0 5
+  changed_when: true
+  when: sp_ops_time_sync_restart_started
+
+- name: Reload original sources without a restart before cutover
+  ansible.builtin.command:
+    argv: [/usr/bin/chronyc, reload, sources]
+  changed_when: true
+  when:
+    - not sp_ops_time_sync_restart_started
+    - sp_ops_time_sync_warm_file.changed | default(false)
+      or sp_ops_time_sync_cutover_started
+
+- name: Wait for bounded correction after recovering the prior source set
+  ansible.builtin.command:
+    argv: [/usr/bin/timeout, '90', /usr/bin/chronyc, waitsync,
+           '18', '0.1', '0', '5']
+  changed_when: false
+  when: not sp_ops_time_sync_restart_started
+
+- name: Verify previous synchronization after recovery
+  ansible.builtin.include_tasks: observe.yml
+
+- name: Check kernel synchronization after recovery
+  ansible.builtin.command:
+    argv: [/usr/bin/timedatectl, show, -p, NTPSynchronized]
+  changed_when: false
+  register: sp_ops_time_sync_kernel_clock
+
+- name: Require a synchronized original source after recovery
+  ansible.builtin.assert:
+    that:
+      - sp_ops_time_sync_synchronized
+      - "'NTPSynchronized=yes' in sp_ops_time_sync_kernel_clock.stdout_lines"
+      - >-
+        sp_ops_time_sync_source in sp_ops_time_sync_original_sources
+      - sp_ops_time_sync_measured_offset | float | abs <= 0.1
+    fail_msg: >-
+      Chrony recovery could not confirm previous synchronization. Inspect the
+      service immediately with the retained private recovery files.
+
+- name: Restore the exact previous persistent configuration after recovery
+  ansible.builtin.copy:
+    src: "{{ sp_ops_time_sync_backup.path }}/chrony.conf"
+    dest: /etc/chrony/chrony.conf
+    remote_src: true
+    owner: root
+    group: "{{ sp_ops_time_sync_original_main_stat.gid }}"
+    mode: "{{ sp_ops_time_sync_original_main_stat.mode }}"
+  when: >-
+    sp_ops_time_sync_restart_started or sp_ops_time_sync_cutover_started
+    or sp_ops_time_sync_recovery_staged.changed | default(false)
