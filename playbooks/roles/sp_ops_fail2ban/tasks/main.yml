@@ -1,0 +1,60 @@
+---
+- name: Require the selected dBmap checkout and fail2ban manager
+  ansible.builtin.assert:
+    that:
+      - sp_ops_application.kind == 'local'
+      - sp_ops_application.checkout is match('^/srv/[A-Za-z0-9_.-]+$')
+    fail_msg: dBmap fail2ban requires the selected local application checkout.
+
+- name: Inspect fail2ban service state before firewall provisioning
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, fail2ban.service]
+  check_mode: false
+  changed_when: false
+  failed_when: sp_ops_fail2ban_service.rc not in [0, 3, 4]
+  register: sp_ops_fail2ban_service
+
+- name: Preview dBmap fail2ban coverage
+  ansible.builtin.command:
+    argv: ["{{ sp_ops_application.checkout }}/scripts/fail2ban.sh", dry-run]
+  args:
+    chdir: "{{ sp_ops_application.checkout }}"
+  become: false
+  check_mode: false
+  changed_when: false
+  register: sp_ops_fail2ban_plan
+
+- name: Read current dBmap fail2ban status
+  ansible.builtin.command:
+    argv: ["{{ sp_ops_application.checkout }}/scripts/fail2ban.sh", status]
+  args:
+    chdir: "{{ sp_ops_application.checkout }}"
+  become: false
+  check_mode: false
+  changed_when: false
+  failed_when: sp_ops_fail2ban_status.rc not in [0, 1]
+  register: sp_ops_fail2ban_status
+
+- name: Show the reviewed dBmap fail2ban plan
+  ansible.builtin.debug:
+    msg: "{{ sp_ops_fail2ban_plan.stdout_lines }}"
+
+- name: Install dBmap jails when fail2ban is not active
+  ansible.builtin.command:
+    argv: ["{{ sp_ops_application.checkout }}/scripts/fail2ban.sh", install]
+  args:
+    chdir: "{{ sp_ops_application.checkout }}"
+  register: sp_ops_fail2ban_install
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - sp_ops_fail2ban_service.rc != 0
+
+- name: Verify fail2ban service after installation
+  ansible.builtin.command:
+    argv: [/usr/bin/systemctl, is-active, fail2ban.service]
+  check_mode: false
+  changed_when: false
+  when:
+    - not ansible_check_mode
+    - sp_ops_fail2ban_service.rc != 0
