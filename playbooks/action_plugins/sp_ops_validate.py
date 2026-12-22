@@ -38,6 +38,7 @@ CAPABILITIES = {
     "logging": True,
     "docker": True,
     "dns_caching": True,
+    "fail2ban": True,
     "application_checkout": True,
     "application_certificates": True,
     "application_initialize": True,
@@ -47,7 +48,7 @@ CAPABILITIES = {
     "backup_restore": True,
 }
 HOST_BASELINE = ("base", "git", "time_sync", "dns_caching", "security_updates",
-                 "logging", "firewall", "docker")
+                 "logging", "fail2ban", "firewall", "docker")
 IDENTITY_KEYS = {
     "sp_ops_schema_version", "sp_ops_environment",
     "sp_ops_installation", "sp_ops_capabilities", "sp_ops_ntp_policy",
@@ -271,13 +272,20 @@ def validate_policy(values, environment, installation, requested):
     require(all(type(state) is bool for state in enabled.values()), "Capability states must be YAML booleans.")
     if requested.strip() == "baseline":
         selected = [name for name in HOST_BASELINE if enabled.get(name, False)]
+        if "firewall" in selected and enabled.get("fail2ban", True):
+            selected.insert(selected.index("firewall"), "fail2ban")
         require(selected, "No host baseline capabilities are enabled in this installation.")
     else:
         selected = [item.strip() for item in requested.split(",")] if requested else []
+        if "firewall" in selected and "fail2ban" not in selected:
+            require(enabled.get("fail2ban", True),
+                    "Firewall provisioning requires fail2ban; explicitly enable it before the firewall.")
+            selected.insert(selected.index("firewall"), "fail2ban")
     require(len(selected) == len(set(selected)) and all(item in CAPABILITIES for item in selected),
             "Unknown, blank or duplicate capability selection. Use a comma-separated list of documented names.")
     for name in selected:
-        require(enabled.get(name, False), f"Capability {name} is disabled in this installation.")
+        require(enabled.get(name, name == "fail2ban"),
+                f"Capability {name} is disabled in this installation.")
         require(CAPABILITIES[name], f"Capability {name} is unavailable in this version of SP-OPS.")
     if "application_deploy" in selected:
         require(enabled.get("docker") and enabled.get("firewall"),
@@ -1216,7 +1224,7 @@ class ActionModule(ActionBase):
                 selected = set(capabilities)
                 require(not os.environ.get("SP_OPS_BACKUP_ID") or selected & BACKUP_CAPABILITIES,
                         "BACKUP_ID is only used for backup operations.")
-                if selected & APPLICATION_CAPABILITIES:
+                if selected & (APPLICATION_CAPABILITIES | {"fail2ban"}):
                     require(list(hosts) == [target], "Application delivery requires one exact host alias.")
                     application = application_selection(install, target)
                     if {"application_certificates", "application_deploy"} & selected:
@@ -1238,7 +1246,8 @@ class ActionModule(ActionBase):
                 if provision or preflight == "1":
                     require(list(hosts) == [target], "Preflight and provisioning require the exact alias of one inventory host.")
                     if provision:
-                        require(baseline_requested or len(capabilities) == 1,
+                        require(baseline_requested or len(capabilities) == 1
+                                or capabilities == ["fail2ban", "firewall"],
                                 "Select one available capability or baseline.")
                         if "time_sync" in capabilities:
                             ntp_policy = hosts[target].get("sp_ops_ntp_policy", "preserve")
@@ -1307,6 +1316,7 @@ class ActionModule(ActionBase):
                     "logging": "Configure bounded persistent systemd journal storage.",
                     "dns_caching": "Configure the existing systemd-resolved cache and retain "
                                    "existing upstream, per-link and split-DNS settings.",
+                    "fail2ban": "Configure dBmap fail2ban jails from the selected application checkout before firewall provisioning.",
                 }
                 for capability in capabilities:
                     if capability in intentions:
@@ -1350,6 +1360,15 @@ class ActionModule(ActionBase):
                                 "backup_store": "Verify and transfer the selected backup to private controller storage.",
                                 "backup_restore": "Replace selected database and broker state in the deployed, stopped application without starting services.",
                             }[capability])
+                    elif capability == "fail2ban":
+                        result["selection"].update(
+                            application_owner=effective[target].user,
+                            intended_change=intentions[capability],
+                        )
+                        result["selection"]["application"] = {
+                            key: value for key, value in application.items()
+                            if key != "deployment"
+                        }
                     intentions[capability] = result["selection"]["intended_change"]
                 for capability, keys in (
                     ("dns_caching", ("dns_stale_retention_seconds",)),

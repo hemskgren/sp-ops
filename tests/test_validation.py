@@ -253,7 +253,7 @@ def test_docker_requires_enabled_firewall():
     values["sp_ops_firewall_allow_ssh_from_anywhere"] = True
     assert validation.validate_policy(values, "lab", "example-a", "docker")[1] == ["docker"]
     values["sp_ops_capabilities"]["docker"] = False
-    assert validation.validate_policy(values, "lab", "example-a", "firewall")[1] == ["firewall"]
+    assert validation.validate_policy(values, "lab", "example-a", "firewall")[1] == ["fail2ban", "firewall"]
 
 
 @pytest.mark.parametrize("ports,sources,valid", [
@@ -270,7 +270,7 @@ def test_firewall_application_ingress_policy(ports, sources, valid):
               "sp_ops_firewall_allow_ssh_from_anywhere": True,
               "sp_ops_firewall_application_ports": ports, "sp_ops_firewall_application_sources": sources}
     if valid:
-        assert validation.validate_policy(values, "lab", "example-a", "firewall")[1] == ["firewall"]
+        assert validation.validate_policy(values, "lab", "example-a", "firewall")[1] == ["fail2ban", "firewall"]
         rules = validation.firewall_application_rules(values)
         assert len(rules) == len(ports) * len(sources) * 2
         if rules:
