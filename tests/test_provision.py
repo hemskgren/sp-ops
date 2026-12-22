@@ -497,7 +497,7 @@ def test_baseline_native_orchestration(ssh_service, tmp_path, case, scenario):
         summary = outcome(output)
         assert summary["failed"] == summary["blocked"] == []
         assert summary["completed"] == selected
-        assert set(summary["skipped"]) == {"base", "git", "time_sync", "dns_caching", "security_updates", "logging", "firewall", "docker"} - set(selected)
+        assert set(summary["skipped"]) == {"base", "git", "time_sync", "dns_caching", "security_updates", "logging", "fail2ban", "firewall", "docker"} - set(selected)
         status, output = run()
         assert status == 0 and "changed=0" in output and "changed=1" not in output, output
         assert "application_deploy: starting" not in output and "backup_restore: starting" not in output
