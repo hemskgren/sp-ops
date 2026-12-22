@@ -416,7 +416,8 @@ def test_baseline_native_orchestration(ssh_service, tmp_path, case, scenario):
     if scenario in {"subset", "partial-failure", "interactive"}:
         selected = ["base", "git", "logging"]
     # Application and backup capabilities do not participate, even when enabled.
-    enable(inventory, {**dict.fromkeys(reversed(selected), True), "application_deploy": True,
+    enable(inventory, {**dict.fromkeys(reversed(selected), True), "fail2ban": False,
+                       "application_deploy": True,
                        "backup_restore": True})
     with (inventory / "group_vars/all.yml").open("a") as config:
         config.write("sp_ops_firewall_allow_ssh_from_anywhere: true\n"
